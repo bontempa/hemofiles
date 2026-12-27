@@ -1,0 +1,163 @@
+namespace hemofiles
+
+// Bounded, in-worker inventory. Reopen every source and staged entry before
+// publishing. Never delete a tree by walking names, including on failure.
+priv struct Mark {
+    path: str
+    from: [i64; 11]
+    into: [i64; 11]
+}
+priv struct Transfer {
+    client: i32
+    until: u64
+    marks: Vec<Mark> = []
+    text: u64 = 0
+    bytes: std.bytes.Bytes
+}
+
+priv fn active(t: Transfer) -> bool needs { Linux, std.sys.Clock } {
+    std.sys.Clock.now() < t.until && Linux.disconnected(t.client) == 0
+}
+
+priv fn matches(fd: i32, before: [i64]) -> bool needs { Linux } {
+    let now = [0i64; 11]
+    if Linux.stat(fd,mut now) != 0 { return false }
+    for i in 0..11 { if now[i] != before[i] { return false } }
+    true
+}
+
+priv fn still(store: Store, path: str, pinned: i32) -> bool needs { Linux } {
+    let current = lookup(store,path,1)
+    if current < 0 { return false }
+    defer Linux.close(current)
+    let a = [0i64; 8]
+    let b = [0i64; 8]
+    Linux.stat(pinned,mut a) == 0 && Linux.stat(current,mut b) == 0 && a[5] == b[5] && a[6] == b[6]
+}
+
+priv fn stream_file(src: i32, dst: i32, size: u64, mut t: Transfer) -> bool needs { Linux, std.sys.Clock } {
+    let pos: u64 = 0
+    while pos < size {
+        if !active(t) { return false }
+        let n = Linux.read(src,mut t.bytes.slice_mut(0,std.num.min(65536,size-pos)),pos)
+        if n <= 0 || Linux.write(dst,t.bytes.view_range(0,n.to_u64())) != n { return false }
+        pos += n.to_u64()
+    }
+    Linux.sync(dst) == 0
+}
+
+priv fn branch(store: Store, src: i32, dst: i32, relative: str, depth: u64, limit: u64, mut t: Transfer)
+    -> bool needs { Linux, std.sys.Clock } {
+    if depth > 48 { return false }
+    let stream = Linux.dir(src)
+    if stream == 0 { return false }
+    defer Linux.end(stream)
+    let buf = std.bytes.Bytes.new()
+    buf.resize(256,0)
+    loop {
+        let n = Linux.next(stream,mut buf.slice_mut(0,256))
+        if n == 0 { return Linux.sync(dst) == 0 }
+        if n < 0 || !active(t) { return false }
+        let name = buf.to_str_range(0,n.to_u64()) ?? ""
+        if name == "." || name == ".." { continue }
+        if !safe_name(name) { return false }
+        let path = if relative == "" { name.clone() } else { "$relative/$name" }
+        t.text += path.len()
+        if path.len()+limit+1 > 4095 || t.text > 16_000_000 || t.marks.len() >= 100_000 { return false }
+        let child = Linux.open(src,name,0,0)
+        if child < 0 { return false }
+        defer Linux.close(child)
+        let meta = [0i64; 11]
+        if !inspect(store,child,mut meta) || Linux.permit(child,0) == 0 { return false }
+        let stamp = [0i64; 11]
+        if meta[0] == 2 {
+            if Linux.mkdir(dst,name) != 0 { return false }
+            let dir = Linux.open(dst,name,1,0)
+            if dir < 0 { return false }
+            defer Linux.close(dir)
+            if !branch(store,child,dir,path,depth+1,limit,mut t) || !inspect(store,dir,mut stamp) { return false }
+        } else {
+            let file = Linux.reader(child)
+            if file < 0 { return false }
+            defer Linux.close(file)
+            let tmp = Linux.temp(dst)
+            if tmp < 0 { return false }
+            defer Linux.close(tmp)
+            if !stream_file(file,tmp,meta[1].to_u64(),mut t) || Linux.link(tmp,dst,name) != 0 || !inspect(store,tmp,mut stamp) { return false }
+        }
+        if stamp[0] != meta[0] || (meta[0] == 1 && stamp[1] != meta[1]) { return false }
+        t.marks.push(Mark { path, from: meta, into: stamp })
+    }
+}
+
+priv fn verify_tree(t: Transfer, src: i32, dst: i32) -> bool needs { Linux, std.sys.Clock } {
+    for item in t.marks {
+        if !active(t) { return false }
+        let a = Linux.open(src,item.path,0,0)
+        if a < 0 { return false }
+        defer Linux.close(a)
+        let b = Linux.open(dst,item.path,0,0)
+        if b < 0 { return false }
+        defer Linux.close(b)
+        if !matches(a,item.from) || !matches(b,item.into) { return false }
+    }
+    true
+}
+
+priv fn transfer(store: Store, path: str, to: str, fd: i32, child: i32, dest: i32, moving: bool, socket: i32)
+    -> Reply needs { Linux, std.sys.Clock, std.sys.Random } {
+    let a = path.rsplit_once("/") ?? return problem(400,"Missing source")
+    let b = to.rsplit_once("/") ?? return problem(400,"Missing destination")
+    if to == path || to.starts_with("$path/") || Linux.absent(dest,b.after) == 0 { return problem(409,"Destination exists or is inside source") }
+    let meta = [0i64; 11]
+    if !inspect(store,child,mut meta) || Linux.permit(child,0) == 0 { return problem(403,"Source unreadable") }
+    let entropy = std.sys.Random.bytes(16) ?? return problem(503,"Randomness unavailable")
+    let id = std.enc.hex_str(entropy)
+    let stage = ".hf-stage-$id"
+    let recovery = ".hf-recovery-$id"
+    let original = "${a.before}/$recovery/${a.after}"
+    if moving && original.len() > 4095 { return problem(409,"Recovery path too long") }
+    let t = Transfer { client: socket, until: std.sys.Clock.now()+28_800_000_000_000, bytes: std.bytes.Bytes.new() }
+    t.bytes.resize(65536,0)
+    let dir = meta[0] == 2
+    if dir && Linux.mkdir(dest,stage) != 0 { return problem(409,"Cannot stage folder") }
+    let out = if dir { Linux.open(dest,stage,1,0) } else { Linux.temp(dest) }
+    if out < 0 { return problem(409,"Cannot stage destination") }
+    defer Linux.close(out)
+    if dir {
+        let size = std.num.max(path.len(),to.len())
+        if !branch(store,child,out,"",0,if moving { std.num.max(size,original.len()) } else { size },mut t) {
+            return problem(409,"Unsafe, incomplete or interrupted folder copy. Inspect private staging $stage offline.")
+        }
+    } else {
+        let src = Linux.reader(child)
+        if src < 0 { return problem(403,"Cannot read file") }
+        defer Linux.close(src)
+        if !stream_file(src,out,meta[1].to_u64(),mut t) { return problem(507,"Copy interrupted or write failed") }
+    }
+    let staged = [0i64; 11]
+    if Linux.stat(out,mut staged) != 0 || !verify_tree(t,child,out) || !matches(out,staged) || !matches(child,meta) || !still(store,a.before,fd) || !still(store,b.before,dest) ||
+       Linux.current(fd,a.after,child,0) == 0 || !online(store) || !active(t) { return problem(409,"Transfer changed or cancelled; check staging $id") }
+    if dir {
+        if Linux.current(dest,stage,out,0) == 0 || Linux.rename(dest,stage,dest,b.after) != 0 { return problem(409,"Not published; inspect $stage") }
+    } else if Linux.link(out,dest,b.after) != 0 { return problem(409,"Destination changed") }
+    if Linux.sync(dest) != 0 || Linux.current(dest,b.after,out,0) == 0 { return problem(507,"Publication uncertain; source retained. Check both paths.") }
+    if !moving { return ok() }
+    // Publication is durable first. Keep exactly the original inode under a
+    // unique, visible recovery directory. Never replay or recursively unlink.
+    if !active(t) || !online(store) || !still(store,a.before,fd) || !still(store,b.before,dest) ||
+       !matches(child,meta) || Linux.current(fd,a.after,child,0) == 0 || Linux.mkdir(fd,recovery) != 0 {
+        return problem(409,"Copy published; original not moved. Inspect both paths.")
+    }
+    let hold = Linux.open(fd,recovery,1,0)
+    if hold < 0 { return problem(409,"Copy published; original not moved") }
+    defer Linux.close(hold)
+    if Linux.sync(fd) != 0 || Linux.current(fd,recovery,hold,0) == 0 || Linux.current(fd,a.after,child,0) == 0 ||
+       Linux.current(dest,b.after,out,0) == 0 || !active(t) || Linux.rename(fd,a.after,hold,a.after) != 0 {
+        return problem(409,"Copy published; original not moved. Check $recovery.")
+    }
+    if Linux.sync(hold) != 0 || Linux.sync(fd) != 0 || Linux.current(hold,a.after,child,0) == 0 {
+        return problem(507,"Check both paths and recovery $original before continuing")
+    }
+    json("{\"ok\":true,\"recovery\":${std.json.encode(original)}}")
+}

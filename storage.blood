@@ -1,0 +1,114 @@
+namespace hemofiles
+
+priv extern service Linux {
+    fn roots(parent: i32, key: i32, a: i32, b: i32, c: i32, strict: i32) -> i32 = "hf_roots";
+    fn current(parent: i32, name: [u8], fd: i32, volume: i32) -> i32 = "hf_current";
+    fn absent(fd: i32, name: [u8]) -> i32 = "hf_absent";
+    fn permit(fd: i32, writing: i32) -> i32 = "hf_permit";
+    fn credentials(fd: i32) -> i32 = "hf_load";
+    fn password(user: [u8], secret: [u8]) -> i32 = "hf_password";
+    fn lan(fd: i32, device: [u8], ip: [u8], prefix: u32, phase: i32) -> u32 = "hf_lan";
+    fn local(fd: i32) -> i32 = "hf_local";
+    fn tailnet_listen(addr: [u8], devices: [u8], port: u32) -> i32 = "hf_tailnet_listen";
+    fn tailnet_peer(fd: i32, addr: [u8], devices: [u8]) -> u32 = "hf_tailnet_peer";
+    fn poll(app: i32, health: i32, tailnet: i32) -> i32 = "hf_poll";
+    fn job(listener: i32, health: i32, tailnet: i32, mode: i32) -> i32 = "hf_job";
+    fn finish() = "hf_finish";
+    fn revoke() = "hf_revoke";
+    fn open(parent: i32, path: [u8], dir: i32, volume: i32) -> i32 = "hf_open";
+    fn cache(parent: i32, a: i32, b: i32, c: i32, location: [u8]) -> i32 = "hf_cache";
+    fn close(fd: i32) = "hf_close";
+    fn reader(fd: i32) -> i32 = "hf_reader";
+    fn stat(fd: i32, mut info: [i64]) -> i32 = "hf_stat";
+    fn space(fd: i32, mut info: [u64]) -> i32 = "hf_space";
+    fn dir(fd: i32) -> u64 = "hf_dir";
+    fn end(handle: u64) = "hf_end";
+    fn next(handle: u64, mut name: [u8]) -> i32 = "hf_next";
+    fn read(fd: i32, mut bytes: [u8], offset: u64) -> i64 = "hf_read";
+    fn write(fd: i32, bytes: [u8]) -> i64 = "hf_write";
+    fn temp(fd: i32) -> i32 = "hf_temp";
+    fn sync(fd: i32) -> i32 = "hf_sync";
+    fn link(fd: i32, dest: i32, name: [u8]) -> i32 = "hf_link";
+    fn mkdir(fd: i32, name: [u8]) -> i32 = "hf_mkdir";
+    fn unlink(fd: i32, name: [u8], dir: i32) -> i32 = "hf_unlink";
+    fn rename(fd: i32, name: [u8], dest: i32, target: [u8]) -> i32 = "hf_rename";
+    fn disconnected(fd: i32) -> i32 = "hf_gone";
+    fn writable(fd: i32) -> i32 = "hf_writable";
+    fn timeout(fd: i32) -> i32 = "hf_timeout";
+}
+
+priv struct Store {
+    parent: i32 = -1
+    cache: str = ""
+    disks: Vec<i32>
+    token_dev: i64
+    token_ino: i64
+}
+
+priv fn online(store: Store) -> bool needs { Linux } {
+    let names = volumes()
+    for i in 0..names.len() {
+        if Linux.current(store.parent,names[i],store.disks[i],1) == 0 { return false }
+    }
+    true
+}
+
+priv fn volumes() -> Vec<str> { ["HDD-Storage", "SSD-Storage", "eMMC-Storage"] }
+
+priv fn safe_name(s: str) -> bool {
+    if s.starts_with(".hf-stage-") || s == "" || s == "." || s == ".." || s.len() > 255 { return false }
+    for c in s.chars() {
+        if c < 32 || c == 127 || c == '/' || c == '\\' { return false }
+    }
+    true
+}
+
+priv fn valid(p: str, child: bool) -> bool {
+    if p.len() > 4095 { return false }
+    let parts = p.split("/")
+    if parts.is_empty() || !volumes().contains(parts[0]) || (child && parts.len() == 1) { return false }
+    for s in parts { if !safe_name(s) { return false } }
+    true
+}
+
+priv fn excluded(p: str) -> bool {
+    let paths: Vec<str> = ["HDD-Storage/Backup/Time Machine", "eMMC-Storage/backups"]
+    for x in paths { if p == x || p.starts_with("$x/") { return true } }
+    false
+}
+
+priv fn lookup(store: Store, path: str, dir: i32) -> i32 needs { Linux } {
+    if !valid(path, false) { return -1 }
+    let names = volumes()
+    for i in 0..names.len() {
+        if path == names[i] { return Linux.open(store.disks[i], ".", dir, 0) }
+        if path.starts_with("${names[i]}/") {
+            return Linux.open(store.disks[i], path[names[i].len()+1..], dir, 0)
+        }
+    }
+    -1
+}
+
+priv fn inspect(store: Store, fd: i32, mut info: [i64]) -> bool needs { Linux } {
+    if Linux.stat(fd, mut info) != 0 { return false }
+    info[0] == 2 || (info[0] == 1 && info[3] == 1 &&
+        (info[5] != store.token_dev || info[6] != store.token_ino))
+}
+
+priv fn open_file(store: Store, path: str, mut info: [i64]) -> i32 needs { Linux } {
+    let fd = lookup(store, path, 0)
+    if fd < 0 { return -1 }
+    defer Linux.close(fd)
+    if !inspect(store, fd, mut info) || info[0] != 1 { return -1 }
+    Linux.reader(fd)
+}
+
+test "volume boundaries" {
+    assert valid("HDD-Storage/.hidden/été", true)
+    assert !valid("SSD-Storage", true)
+    assert !valid("HDD-Storage/..", true)
+    assert !valid("eMMC-Storage//file", true)
+    assert !valid("SSD-Storage/", true)
+    assert excluded("HDD-Storage/Backup/Time Machine/a")
+    assert !excluded("eMMC-Storage/backups-more")
+}

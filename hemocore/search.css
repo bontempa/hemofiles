@@ -1,0 +1,34 @@
+[data-hc-filtered] { display: none !important; }
+.hc-search {
+  color-scheme: dark;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .625rem;
+  padding: .875rem;
+  border: 1px solid #303540;
+  border-radius: 1rem;
+  background: var(--hc-panel, #16191f);
+  color: var(--hc-text, #edf2fb);
+  font: 500 1rem/1.4 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+.hc-search label { display: grid; gap: .375rem; flex: 1 1 14rem; min-width: 0; }
+.hc-search :is(input, button) {
+  box-sizing: border-box;
+  min-height: 44px;
+  min-width: 0;
+  padding: .55rem .8rem;
+  border: 1px solid #78849b;
+  border-radius: .625rem;
+  background: #0c0e12;
+  color: inherit;
+  font: inherit;
+  touch-action: manipulation;
+}
+.hc-search input { width: 100%; }
+.hc-search input::placeholder, .hc-search output { color: #adb7c9; }
+.hc-search button { background: #20242c; cursor: pointer; }
+.hc-search button:hover { border-color: #98b6ff; background: #303540; }
+.hc-search :focus-visible { outline: 3px solid #98b6ff; outline-offset: 2px; }
+.hc-search output { flex-basis: 100%; font-size: .875rem; font-variant-numeric: tabular-nums; }

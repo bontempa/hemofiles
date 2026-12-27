@@ -1,0 +1,33 @@
+[Unit]
+Description=Hemofiles private loopback file manager
+RequiresMountsFor=/srv/hemofiles/roots/HDD-Storage /srv/hemofiles/roots/SSD-Storage /srv/hemofiles/roots/eMMC-Storage
+ConditionPathIsMountPoint=/srv/hemofiles/roots/HDD-Storage
+ConditionPathIsMountPoint=/srv/hemofiles/roots/SSD-Storage
+ConditionPathIsMountPoint=/srv/hemofiles/roots/eMMC-Storage
+
+[Service]
+User=hemofiles
+Group=hemofiles
+WorkingDirectory=/opt/hemofiles
+ExecStart=/opt/hemofiles/hemofiles --root /srv/hemofiles/roots --token-file /etc/hemofiles/token --port 18765 --mounted
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=/srv/hemofiles/roots/HDD-Storage /srv/hemofiles/roots/SSD-Storage /srv/hemofiles/roots/eMMC-Storage
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+LimitCORE=0
+TasksMax=12
+MemoryMax=1G
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

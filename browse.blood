@@ -1,0 +1,95 @@
+namespace hemofiles
+
+@derive(std.Json)
+priv struct Volume { name: str, total: u64, free: u64 }
+
+priv fn capacity(store: Store, open: bool) -> Reply needs { Linux } {
+    let names = volumes()
+    let rows: Vec<Volume> = []
+    for i in 0..names.len() {
+        let stats = [0u64; 2]
+        if Linux.space(store.disks[i], mut stats) != 0 { return problem(503, "Usage unavailable") }
+        rows.push(Volume { name: names[i].clone(), total: stats[0], free: stats[1] })
+    }
+    json("{\"open\":$open,\"volumes\":${std.json.encode(rows)}}")
+}
+
+@derive(std.Json)
+priv struct Entry {
+    name: str
+    path: str
+    dir: bool
+    size: Option<u64>
+    modified: i64
+    writable: bool
+}
+
+// Stateless callers still get breadth-first listing and the same bounds.
+priv fn browse(store: Store, path: str, query: str) -> Reply needs { Linux, std.sys.Clock, std.sys.Fs } {
+    let ix = FolderIndex {}
+    defer clear_index(mut ix)
+    browse_cached(store,path,query,false,mut ix)
+}
+
+priv fn browse_cached(store: Store, path: str, query: str, ranked: bool, mut ix: FolderIndex) -> Reply
+    needs { Linux, std.sys.Clock, std.sys.Fs } {
+    let fd = lookup(store,path,1)
+    if fd < 0 { clear_index(mut ix); return problem(404,"Folder unavailable") }
+    defer Linux.close(fd)
+    let m = [0i64; 8]
+    if !inspect(store,fd,mut m) { clear_index(mut ix); return problem(404,"Folder unavailable") }
+    let needle = std.text.lower(query)
+    if !needle.is_empty() && excluded(path) { return json("{\"entries\":[],\"truncated\":false}") }
+    if ix.ranked != ranked || !reconcile_events(store,mut ix) || !reusable(ix,path,m,needle) {
+        clear_index(mut ix)
+        start_index(path,m,mut ix)
+        ix.ranked = ranked
+        ix.last = restore(store.cache,path)
+    }
+    advance(store,needle,mut ix)
+    let sums = reconciled(ix)
+    checkpoint(store.cache,sums,mut ix)
+    let entries: Vec<Entry> = []
+    let truncated = ix.broken || ix.cursor < ix.dirs.len()
+    let stale = false
+    let hits = if ranked { rank_names(ix,needle,mut truncated) } else { [] }
+    let count = if ranked { hits.len() } else { ix.rows.len() }
+    for i in 0..count {
+        let row = ix.rows[if ranked { hits[i].index } else { i }]
+        if needle.is_empty() {
+            if row.parent != 0 { break }
+        } else if !ranked && !row.folded.contains(needle) { continue }
+        let p = "${ix.dirs[row.parent].path}/${row.name}"
+        if !needle.is_empty() && excluded(p) { continue }
+        if entries.len() == 1000 { truncated = true; break }
+        // Treat the index as candidates, not permissions or live metadata.
+        let child = lookup(store,p,0)
+        if child < 0 { stale = true; break }
+        defer Linux.close(child)
+        let info = [0i64; 8]
+        if !inspect(store,child,mut info) || (info[0] == 2) != (row.folder != 0) { stale = true; break }
+        let dir = row.folder != 0
+        if info[5] != row.dev || info[6] != row.ino {
+            stale = true; break
+        }
+        let size: Option<u64> = if dir { sums[row.folder] } else { .Some(info[1].to_u64()) }
+        if size is .None { truncated = true }
+        let writable = m[7] != 0 && info[7] != 0
+        if row.parent != 0 {
+            let parent = lookup(store,ix.dirs[row.parent].path,1)
+            writable = parent >= 0 && Linux.permit(parent,1) != 0 && info[7] != 0
+            if parent >= 0 { Linux.close(parent) }
+        }
+        entries.push(Entry { name: row.name.clone(), path: p, dir, size, modified: info[2], writable })
+    }
+    if stale || changed(ix) {
+        clear_index(mut ix)
+        return json("{\"entries\":[],\"truncated\":true}")
+    }
+    if ix.ifd < 0 || ix.full || (ix.broken && ix.cursor == ix.dirs.len()) { clear_index(mut ix) }
+    json("{\"writable\":${m[7] != 0},\"entries\":${std.json.encode(entries)},\"truncated\":${truncated}}")
+}
+test "unavailable size is explicit null" {
+    let row = Entry { name: "d", path: "HDD-Storage/d", dir: true, size: .None, modified: 0, writable: false }
+    assert std.json.encode(row).contains("\"size\":null")
+}

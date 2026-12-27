@@ -1,0 +1,33 @@
+[Unit]
+Description=Hemofiles private LAN (alternative to SSH profile)
+After=network-online.target media-HDD\x2dStorage.mount media-SSD\x2dStorage.mount media-eMMC\x2dStorage.mount
+BindsTo=media-HDD\x2dStorage.mount media-SSD\x2dStorage.mount media-eMMC\x2dStorage.mount
+Wants=network-online.target
+RequiresMountsFor=/media/HDD-Storage /media/SSD-Storage /media/eMMC-Storage
+ConditionPathIsSymbolicLink=!/etc/hemofiles/lan
+ConditionPathIsSymbolicLink=!/var/cache/hemofiles
+ConditionPathIsMountPoint=/media/HDD-Storage
+ConditionPathIsMountPoint=/media/SSD-Storage
+ConditionPathIsMountPoint=/media/eMMC-Storage
+
+[Service]
+User=hemofiles
+Group=hemofiles
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryMax=1G
+TasksMax=16
+KillMode=control-group
+ExecStart=/usr/bin/bwrap --die-with-parent --unshare-all --share-net --new-session --cap-drop ALL --clearenv \
+    --ro-bind /usr/lib /usr/lib --symlink usr/lib /lib --symlink usr/lib /lib64 --symlink lib /usr/lib64 \
+    --dev /dev --proc /proc --ro-bind /opt/hemofiles /app --chdir /app \
+    --ro-bind /etc/hemofiles/lan /config --bind /var/cache/hemofiles /cache \
+    --dir /media --bind /media/HDD-Storage /media/HDD-Storage --bind /media/SSD-Storage /media/SSD-Storage \
+    --bind /media/eMMC-Storage /media/eMMC-Storage --remount-ro / \
+    /app/hemofiles --root /media --login-file /config/login --port 8085 --mounted --lan \
+    --interface eth0 --ip 10.20.4.10 --prefix 22 --cache-dir /cache
+
+[Install]
+WantedBy=multi-user.target

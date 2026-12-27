@@ -1,0 +1,92 @@
+namespace hemofiles
+
+// One replaceable snapshot. Never restore descriptors, watch state, permissions,
+// or a scan cursor. Fresh enumeration proves membership even on filesystems
+// with coarse timestamps, and fresh stat sees writes while the server was off.
+@derive(std.Json, Copy)
+priv struct Rollup {
+    parent: u64
+    dev: i64
+    ino: i64
+    direct: u64
+    total: u64
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    root: str = ""
+    dirs: Vec<Rollup> = []
+    rows: Vec<Candidate> = []
+}
+
+priv fn options() -> kv.Config {
+    kv.Config { memtable_bytes: 4_194_304, block_cache_slots: 16, blob_threshold: 0 }
+}
+
+priv fn cache_ready(path: str) -> bool needs { std.sys.Fs } {
+    let db = kv.KvDb.open_with(path,options()) ?? return false
+    kv.KvDb.close(move db) ?? return false
+    true
+}
+
+priv fn restore(cache: str, path: str) -> Snapshot needs { std.sys.Fs } {
+    if cache == "" || excluded(path) { return Snapshot {} }
+    let db = kv.KvDb.open_with(cache,options()) ?? return Snapshot {}
+    defer kv.KvDb.close_quiet(move db)
+    let .Some(data) = (db.get("folder-v1") ?? .None) else { return Snapshot {} }
+    if data.len() > 2_000_000 { return Snapshot {} }
+    let s = std.json.decode_bytes<Snapshot>(data) ?? return Snapshot {}
+    if s.root != path { return Snapshot {} }
+    s
+}
+
+priv fn fold_candidate(ix: FolderIndex, name: str, at: u64, m: [i64]) -> str {
+    let i = ix.rows.len()
+    if i < ix.last.rows.len() {
+        let c = ix.last.rows[i]
+        if c.parent == at && c.name == name && c.dev == m[5] && c.ino == m[6] { return c.folded.clone() }
+    }
+    std.text.lower(name)
+}
+
+// Reuse a rollup only after every direct byte count and tree edge agrees.
+// Folder indices are assigned in BFS order; no stored index is dereferenced.
+priv fn reconciled(ix: FolderIndex) -> Vec<Option<u64>> {
+    if ix.cursor != ix.dirs.len() || ix.broken || ix.last.dirs.len() != ix.dirs.len() { return totals(ix) }
+    let sums: Vec<Option<u64>> = []
+    for i in 0..ix.dirs.len() {
+        let d = ix.dirs[i]
+        let p = ix.last.dirs[i]
+        if !d.known || d.dev != p.dev || d.ino != p.ino || d.parent != p.parent || d.bytes != p.direct {
+            return totals(ix)
+        }
+        sums.push(.Some(p.total))
+    }
+    sums
+}
+
+priv fn checkpoint(cache: str, sums: [Option<u64>], mut ix: FolderIndex) needs { std.sys.Fs } {
+    if cache == "" || ix.saved || ix.broken || ix.cursor != ix.dirs.len() || ix.full || ix.ifd < 0 { return }
+    ix.saved = true
+    if ix.dirs.len() > 8192 || excluded(ix.dirs[0].path) { ix.last = Snapshot {}; return }
+    let s = Snapshot { root: ix.dirs[0].path.clone() }
+    for i in 0..ix.dirs.len() {
+        let .Some(total) = sums[i] else { return }
+        let d = ix.dirs[i]
+        s.dirs.push(Rollup { parent: d.parent, dev: d.dev, ino: d.ino, direct: d.bytes, total })
+    }
+    // For broad trees persist only directory identities and sizes; never
+    // serialize a 300k-row vector just to discover it exceeds the cap.
+    if ix.visits <= 8192 && ix.text_bytes <= 512_000 {
+        for r in ix.rows {
+            if !excluded("${ix.dirs[r.parent].path}/${r.name}") { s.rows.push(r.clone()) }
+        }
+    }
+    let text = std.json.encode(s)
+    if text.len() <= 2_000_000 && text != std.json.encode(ix.last) && !changed(ix) {
+        let db = kv.KvDb.open_with(cache,options()) ?? return
+        defer kv.KvDb.close_quiet(move db)
+        db.put("folder-v1",text) ?? return
+    }
+    ix.last = Snapshot {}
+}

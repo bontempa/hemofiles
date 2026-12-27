@@ -1,0 +1,34 @@
+namespace hemofiles
+
+priv fn matches_folder(name: str, needle: str, ranked: bool) -> bool {
+    if !ranked { return std.text.lower(name).contains(needle) }
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    matcher.score_only(needle,name) is .Some(_)
+}
+
+// Literal subsequence, not query syntax. Keep only the best 1001 per batch
+// (the extra result signals truncation); cap worst-case DP work per request.
+priv fn top(mut hits: Vec<fuzzy.Ranked>) {
+    hits.sort_by { (a: fuzzy.Ranked, b: fuzzy.Ranked) -> Ordering =>
+        if a.score == b.score { a.index.cmp(b.index) } else { b.score.cmp(a.score) }
+    }
+    while hits.len() > 1001 { let _ = hits.pop() ?? return }
+}
+
+priv fn rank_names(ix: FolderIndex, needle: str, mut partial: bool) -> Vec<fuzzy.Ranked> {
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let hits: Vec<fuzzy.Ranked> = []
+    let work: u64 = 0
+    for i in 0..ix.rows.len() {
+        let row = ix.rows[i]
+        if row.parent == 0 && excluded("${ix.dirs[0].path}/${row.name}") { continue }
+        work += needle.len()*row.name.len()
+        if work > 32_000_000 { partial = true; break }
+        if matcher.score_only(needle,row.name) is .Some(score) {
+            hits.push(fuzzy.Ranked { index: i, score })
+            if hits.len() == 4096 { top(mut hits) }
+        }
+    }
+    top(mut hits)
+    hits
+}

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0c0e12">
+<title>Hemofiles</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/hemocore/search.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#files">Skip to files</a>
+<header><div class="wrap bar">
+  <h1 translate="no"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 11h10l3 4h14v13H2z" stroke="#c4d6ff" stroke-width="2.3" fill="none"/><path d="M1 19h30l-3 10H3z" fill="#98b6ff"/><path d="M20 1q-9 11 0 11Q29 12 20 1" fill="#ff6877"/></svg>hemofiles</h1>
+  <div id="controls" hidden>
+    <form id="search" role="search"><i data-icon="search"></i><input id="query" name="q" aria-label="Search this folder and subfolders" autocomplete="off" spellcheck="false" placeholder="Search names…"><kbd>/</kbd>
+      <label title="Match letters in order, even with gaps"><input id="fuzzy" name="fuzzy" value="1" type="checkbox" autocomplete="off" aria-describedby="fuzzyHelp">Fuzzy</label>
+      <span id="fuzzyHelp" hidden>Match letters in order, even with gaps. Results start with the best matches.</span><button aria-label="Search" data-icon="go"></button></form>
+    <span id="connection" role="status"></span>
+    <button id="refresh" aria-label="Refresh" title="Refresh" data-icon="refresh"></button>
+    <button id="logout" aria-label="Sign out" title="Sign out" data-icon="logout"></button>
+  </div>
+</div></header>
+<div class="wrap">
+  <form class="card" id="login" method="post" hidden>
+    <h2>Sign in to Hemofiles</h2>
+    <div id="localLogin" hidden>
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" disabled>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" spellcheck="false" disabled>
+    </div>
+    <div id="tokenLogin"><label for="token">Access token</label>
+    <input id="token" name="token" type="password" autocomplete="current-password" required spellcheck="false">
+    </div>
+    <p id="authError" role="alert"></p><button class="primary">Sign in</button>
+  </form>
+  <p id="opening" role="status">Connecting…</p>
+  <div id="workspace" hidden>
+    <aside>
+      <div class="scene">
+        <svg viewBox="0 0 300 160" aria-hidden="true" preserveAspectRatio="xMidYMid slice">
+          <defs>
+            <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#111733"/><stop offset=".47" stop-color="#394986"/><stop offset=".79" stop-color="#e99897"/><stop offset="1" stop-color="#393568"/></linearGradient>
+            <radialGradient id="glow"><stop stop-color="#ffdda1" stop-opacity=".46"/><stop offset="1" stop-color="#ffc78c" stop-opacity="0"/></radialGradient>
+            <path id="pine" d="M0 0l-4 11 2-1-5 10 3-1-6 12h20l-6-12 3 1-5-10 2 1z"/>
+          </defs>
+          <rect width="300" height="160" fill="url(#sky)"/>
+          <path stroke="#ffffffaa" stroke-linecap="round" d="M12 31h.4M111 15h1M174 31h.5M201 51h1M152 44h.3M89 77h1M222 17h.5M250 58h1M288 32h1M143 24h.6M193 9h.2M40 10h.2M184 69h.4M233 77h1M279 12h.1M75 60h.1"/>
+          <circle cx="246" cy="34" r="41" fill="url(#glow)"/><path d="M247 22a12 12 0 1 0 11 16q-14 1-11-16" fill="#fff1c8"/>
+          <path fill="#ffd3da44" d="M128 77l84-6-27 4 65-2-66 6zM0 86l79-5-26 5z"/>
+          <path fill="#51518b" d="M0 88l46 14 54-16 59 23 56-28 30 11 34-22 21 16v74H0z"/>
+          <path fill="#2c345f" d="M0 76l40 21 22-3 80 29 53-14 38-8 67-20v79H0z"/>
+          <path fill="#171f40" d="M0 106l53-4 75 31 50-9 45-17 77-6v59H0z"/>
+          <g fill="#151930"><path d="M189 114V98h48v16M198 98a16 16 0 1 1 32 0"/><path stroke="#9b9dd1" d="M198 98a16 16 0 1 1 32 0M213 82q-8 6-7 16"/><path fill="#ffd088" d="M193 101h4v4h-4zm7 0h4v4h-4zm7 0h4v4h-4zm20 0h6v4h-6z"/></g>
+          <g fill="#0e142b"><use href="#pine" x="18" y="93"/><use href="#pine" x="34" y="102"/><use href="#pine" x="58" y="117"/><use href="#pine" x="251" y="97"/><use href="#pine" x="267" y="87"/><use href="#pine" x="280" y="93"/><use href="#pine" x="295" y="79"/><path d="M0 114l116 32 79-10 105-33v57H0z"/></g>
+        </svg>
+        <h2>Storage</h2><div id="summary"></div>
+      </div>
+      <nav id="volumes" class="card" aria-label="Volumes" translate="no"></nav>
+    </aside>
+    <main id="files" tabindex="-1">
+      <div class="tools"><nav aria-label="Breadcrumb" id="crumbs" translate="no"></nav>
+        <button id="mkdir" data-icon="add">New folder</button><button class="primary" id="upload" data-icon="upload">Upload</button>
+        <input type="file" id="picker" multiple hidden aria-label="Choose files">
+      </div>
+      <div id="notice" role="status" hidden></div>
+      <section class="card" aria-label="Files">
+        <div id="context" hidden><strong id="matches"></strong><button id="clearSearch">Close search</button></div>
+        <div id="actions" hidden><strong id="count"></strong><button id="rename">Rename</button><button id="copy">Copy</button>
+          <button id="preview" hidden>Preview</button><button id="inspect" hidden>Inspect archive</button>
+          <button id="zip" title="Up to 64 files, 4 MiB total">Download ZIP</button><button id="tar" title="Up to 64 files, 4 MiB total">Download TAR</button><button id="move">Move</button><button class="danger" id="delete">Delete</button><button id="clear" aria-label="Clear selection" data-icon="close"></button></div>
+        <table><thead><tr><th><label><input type="checkbox" id="all" aria-label="Select all visible items"></label></th><th><button data-sort="name">Name</button></th><th>Kind</th><th><button data-sort="modified">Modified</button></th><th><button data-sort="size">Size</button></th><th aria-label="Actions"></th></tr></thead><tbody translate="no"></tbody></table>
+        <div id="state" role="status"></div><footer id="stats"></footer>
+      </section>
+    </main>
+  </div>
+</div>
+<dialog aria-labelledby="title"><form id="edit">
+  <h2 id="title"></h2><p id="detail" translate="no"></p>
+  <label id="field"><span></span><input name="destination" autocomplete="off" spellcheck="false"></label>
+  <p id="hint"></p><p id="error" role="alert"></p><progress hidden aria-label="Operation progress"></progress>
+  <a id="browseAgain" target="_blank" rel="noopener" hidden>Browse in a new tab</a>
+  <div class="buttons"><button type="button" id="cancel">Cancel</button><button id="accept"></button></div>
+</form></dialog>
+<dialog id="viewer" aria-labelledby="viewName">
+  <h2 id="viewName" translate="no"></h2>
+  <p id="viewStatus" role="status"></p><div id="memberSearch"></div><div id="viewBody" translate="no"></div>
+  <form method="dialog" class="buttons"><button>Close</button></form>
+</dialog>
+</body></html>

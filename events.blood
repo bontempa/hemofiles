@@ -1,0 +1,78 @@
+namespace hemofiles
+
+// Watch.attach recursively discovers paths by name; Hemofiles must pin each
+// directory under openat2 instead. Feed the same upstream coalescer with the
+// descriptor PAL's Linux inotify records. Only content-only bursts can be
+// applied in place; namespace events, unknown names and overflow force BFS.
+priv fn word(b: [u8], i: u64) -> u64 {
+    b[i].to_u64() | (b[i+1].to_u64()<<8) | (b[i+2].to_u64()<<16) | (b[i+3].to_u64()<<24)
+}
+
+priv fn collect(ix: FolderIndex, data: std.bytes.Bytes, n: u64, mut batch: watch.Coalescer) -> bool {
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < n {
+        if n-i < 16 || count >= 64 { return false }
+        let head = data.view_range(i,i+16)
+        let wd = word(head,0)
+        let mask = word(head,4)
+        let len = word(head,12)
+        i += 16
+        if (mask != 2 && mask != 8) || len == 0 || len > n-i { return false }
+        let end = std.bytes.find(data,i,i+len,b"\0")
+        if end == i+len { return false }
+        let name = data.to_str_range(i,end) ?? return false
+        if !safe_name(name) { return false }
+        let found = for d in ix.dirs {
+            if d.wd >= 0 && d.wd.to_u64() == wd {
+                if d.hidden { return false }
+                batch.record(0,0,"${d.path}/$name",.Update)
+                break true
+            }
+        } else { false }
+        if !found { return false }
+        count += 1
+        i += len
+    }
+    count > 0
+}
+
+priv fn refresh_file(store: Store, path: str, mut ix: FolderIndex) -> bool needs { Linux } {
+    let fd = lookup(store,path,0)
+    if fd < 0 { return false }
+    defer Linux.close(fd)
+    let m = [0i64; 8]
+    if !inspect(store,fd,mut m) || m[0] != 1 { return false }
+    let parent = std.path.parent(path) ?? return false
+    for at in 0..ix.dirs.len() {
+        let d = ix.dirs[at]
+        if d.path != parent { continue }
+        for j in d.first..d.end {
+            if ix.rows[j].name != path[parent.len()+1..] { continue }
+            let r = ix.rows[j]
+            if r.folder != 0 || r.dev != m[5] || r.ino != m[6] || d.bytes < r.bytes { return false }
+            ix.dirs[at].bytes -= r.bytes
+            ix.rows[j].bytes = m[1].to_u64()
+            add_bytes(mut ix.dirs[at],m[1].to_u64())
+            ix.saved = false
+            return true
+        }
+        return false
+    }
+    false
+}
+
+priv fn reconcile_events(store: Store, mut ix: FolderIndex) -> bool needs { Linux, std.sys.Fs } {
+    if !changed(ix) { return true }
+    if ix.broken || ix.cursor != ix.dirs.len() { return false }
+    let data = std.bytes.Bytes.new()
+    data.resize(8192,0)
+    let n = std.sys.pal_watch_linux_read(ix.ifd,mut data.slice_mut(0,8192))
+    let batch = watch.Coalescer.new()
+    if n <= 0 || !collect(ix,data,n.to_u64(),mut batch) { return false }
+    let events: Vec<watch.Event> = []
+    let count = batch.flush(mut events)
+    if count == 0 || count > 8 { return false }
+    for event in events { if !refresh_file(store,event.path,mut ix) { return false } }
+    !changed(ix)
+}

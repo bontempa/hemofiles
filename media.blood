@@ -1,0 +1,137 @@
+namespace hemofiles
+
+// All codecs operate on bounded copies of pinned regular files. Never reopen a
+// user path through a codec or write an archive member to the filesystem.
+priv fn media_read(store: Store, path: str, used: u64, limit: u64) -> Option<std.bytes.Bytes> needs { Linux } {
+    let info = [0i64; 8]
+    let fd = open_file(store,path,mut info)
+    if fd < 0 { return .None }
+    defer Linux.close(fd)
+    if info[1] < 0 { return .None }
+    let n = info[1].to_u64()
+    let total = hemocore.index.add_size(.Some(used),.Some(n)) ?? return .None
+    if total > limit { return .None }
+    let data = std.bytes.Bytes.new()
+    data.resize(n,0)
+    let at: u64 = 0
+    while at < n {
+        let got = Linux.read(fd,mut data.slice_mut(at,n),at)
+        if got <= 0 { return .None }
+        at += got.to_u64()
+    }
+    let after = [0i64; 8]
+    if !inspect(store,fd,mut after) || info[1] != after[1] || info[2] != after[2] { return .None }
+    .Some(data)
+}
+
+priv fn media_preview(store: Store, path: str) -> Reply needs { Linux } {
+    let data = media_read(store,path,0,4_194_304) ?? return problem(400,"Unavailable image or larger than 4 MiB")
+    let caps = image.Caps { max_pixels: 4_194_304, max_chunks: 1024 }
+    let ext = std.text.ascii_lower_str(path)
+    let pixels = if ext.ends_with(".png") {
+        image.png_decode(data,caps,.Libpng) ?? return problem(400,"Invalid or oversized PNG")
+    } else if ext.ends_with(".jpg") || ext.ends_with(".jpeg") {
+        image.jpeg_decode(data,caps,8) ?? return problem(400,"Invalid or oversized JPEG")
+    } else { return problem(400,"Preview supports PNG and JPEG only") }
+    let png = image.png_encode(pixels) ?? return problem(400,"Preview unavailable")
+    Reply { mime: "image/png", binary: png }
+}
+
+@derive(std.Json)
+priv struct MediaMember { path: str, dir: bool, size: u64 }
+
+// Reject ambiguous aliases even though the viewer does not extract anything.
+priv fn media_member(mut rows: Vec<MediaMember>, path: str, dir: bool, size: u64) -> bool {
+    if rows.len() >= 256 || path.len() > 512 || path.contains(":") || (dir && size != 0) { return false }
+    let parts = path.split("/")
+    if path.is_empty() || parts.len() > 32 { return false }
+    for part in parts {
+        if !safe_name(part) || part.ends_with(" ") || part.ends_with(".") { return false }
+        let stem = std.text.ascii_lower_str(part.split(".")[0].trim())
+        if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+            (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) &&
+             stem.byte(3) >= 48 && stem.byte(3) <= 57) { return false }
+    }
+    let key = std.text.ascii_lower_str(path)
+    for row in rows {
+        let other = std.text.ascii_lower_str(row.path)
+        if key == other || (!dir && other.starts_with("$key/")) || (!row.dir && key.starts_with("$other/")) { return false }
+    }
+    rows.push(MediaMember { path: path.clone(), dir, size })
+    true
+}
+
+priv fn media_zip(data: [u8], mut rows: Vec<MediaMember>) -> bool {
+    let opts = zip.Options { max_entries: 256, max_archive_bytes: 8_388_608,
+        max_entry_bytes: 4_194_304, max_inflated_bytes: 8_388_608, max_inflate_bytes: 4_194_304 }
+    let archive = zip.Archive.from_bytes_with(data,opts) ?? return false
+    for item in archive.entries() {
+        let mode = item.external_attrs >> 28
+        let dir = item.path.ends_with("/")
+        if mode != 0 && mode != (if dir { 4 } else { 8 }) { return false }
+        if item.uncompressed_size > 100 * item.raw_compressed.len() { return false }
+        let n = if dir { item.path.len()-1 } else { item.path.len() }
+        if !media_member(mut rows,item.path[0..n].clone(),dir,item.uncompressed_size) { return false }
+        // Validate payload size and CRC, discarding each bounded result immediately.
+        let verified = archive.bytes(item.path,opts) ?? return false
+        if verified.len() != item.uncompressed_size { return false }
+    }
+    true
+}
+
+priv fn media_tar(data: [u8], mut rows: Vec<MediaMember>) -> bool {
+    let reader = tar.Reader.with_options(tar.Options { max_entry_bytes: 4_194_304,
+        max_path_bytes: 512, max_tracked_paths: 2048, max_tracked_path_bytes: 262_144 })
+    reader.push(data)
+    reader.finish()
+    loop {
+        let step = reader.next() ?? return false
+        match step {
+            .Entry(h) => {
+                let dir = h.kind is .Directory
+                if !dir && !(h.kind is .Regular) { return false }
+                if !media_member(mut rows,h.path,dir,h.size) { return false }
+            },
+            .End => return true,
+            .NeedMore => return false,
+            _ => ()
+        }
+    }
+}
+
+priv fn media_inspect(store: Store, path: str) -> Reply needs { Linux } {
+    let data = media_read(store,path,0,8_388_608) ?? return problem(400,"Unavailable archive or larger than 8 MiB")
+    let ext = std.text.ascii_lower_str(path)
+    let rows: Vec<MediaMember> = []
+    let good = if ext.ends_with(".zip") { media_zip(data,mut rows) }
+        else if ext.ends_with(".tar") { media_tar(data,mut rows) } else { false }
+    if !good { return problem(400,"Unsafe, invalid or oversized archive (256 entries, 4 MiB each, 8 MiB total, ZIP ratio ≤100:1)") }
+    json("{\"entries\":${std.json.encode(rows)}}")
+}
+
+@derive(std.Json)
+priv struct MediaPack { format: str, paths: Vec<str> }
+
+priv fn media_pack(store: Store, data: [u8]) -> Reply needs { Linux } {
+    let input = std.json.decode_bytes<MediaPack>(data) ?? return problem(400,"Expected format and paths")
+    let zipped = input.format == "zip"
+    if !zipped && input.format != "tar" { return problem(400,"Choose ZIP or TAR") }
+    if input.paths.is_empty() || input.paths.len() > 64 { return problem(400,"Select 1–64 files") }
+    let z = zip.Archive.new()
+    let w = tar.Writer.new()
+    let out: Vec<u8> = []
+    let rows: Vec<MediaMember> = []
+    let used: u64 = 0
+    for path in input.paths {
+        let name = path.rsplit_once("/") ?? return problem(400,"Missing filename")
+        if !media_member(mut rows,name.after,false,0) { return problem(400,"Unsafe or duplicate filename") }
+        let bytes = media_read(store,path,used,4_194_304) ?? return problem(400,"Unavailable file or selection exceeds 4 MiB")
+        used += bytes.len()
+        if zipped { z.put(name.after,bytes,.Stored) ?? return problem(400,"Cannot create ZIP") }
+        else { w.write_entry(tar.Header.file(name.after,bytes.len()),bytes,mut out) ?? return problem(400,"Cannot create TAR") }
+    }
+    if zipped { out = z.to_bytes() }
+    else { w.finish(mut out) ?? return problem(400,"Cannot finish TAR") }
+    Reply { binary: out, mime: "application/octet-stream",
+        extra: "Content-Disposition: attachment; filename=selection.${input.format}\r\n" }
+}

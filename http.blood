@@ -1,0 +1,228 @@
+namespace hemofiles
+
+priv struct Reply {
+    status: u64 = 200
+    mime: str = "application/json; charset=utf-8"
+    body: str = ""
+    extra: str = ""
+    binary: Vec<u8> = []
+    file: i32 = -1
+    offset: u64 = 0
+    length: u64 = 0
+}
+
+priv fn json(body: str) -> Reply { Reply { body: body.clone() } }
+priv fn problem(status: u64, msg: str) -> Reply {
+    Reply { status, body: "{\"error\":${std.json.encode(msg)}}" }
+}
+priv struct Request {
+    peer: u32 = 0
+    method: str
+    route: str
+    path: str = ""
+    query: str = ""
+    ranked: bool = false
+    host: str = ""
+    origin: str = ""
+    marker: str = ""
+    cookie: str = ""
+    range: str = ""
+    length: u64 = 0
+}
+
+priv fn parse(text: str) -> Option<Request> {
+    let lines = text.split("\r\n")
+    if lines.len() < 2 || lines.len() > 100 { return .None }
+    let words = lines[0].split(" ")
+    if words.len() != 3 || (words[2] != "HTTP/1.1" && words[2] != "HTTP/1.0") { return .None }
+    let target = words[1].split("?")
+    if target.is_empty() || target.len() > 2 { return .None }
+    let r = Request { method: words[0].clone(), route: target[0].clone() }
+    let keys: Vec<str> = []
+    if target.len() == 2 {
+        for param in target[1].split("&") {
+            let pair = param.split_once("=") ?? return .None
+            if keys.contains(pair.before) { return .None }
+            keys.push(pair.before.clone())
+            let value = std.enc.percent_decode_form_bytes(pair.after) ?? return .None
+            let decoded = value.to_str() ?? return .None
+            if pair.before == "path" { r.path = decoded }
+            else if pair.before == "q" { r.query = decoded }
+            else if pair.before == "fuzzy" { r.ranked = decoded == "1" }
+        }
+    }
+    let seen: Vec<str> = []
+    for i in 1..lines.len() {
+        let pair = lines[i].split_once(":") ?? return .None
+        let key = std.text.ascii_lower_str(pair.before)
+        if key == "" || seen.contains(key) { return .None }
+        for c in key.chars() {
+            if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' { return .None }
+        }
+        for c in pair.after.chars() { if (c < 32 && c != '\t') || c == 127 { return .None } }
+        if key.starts_with("x-forwarded") || key.starts_with("forwarded") || key == "via" ||
+           key == "x-real-ip" || key == "x-original-url" || key == "x-rewrite-url" || key == "true-client-ip" ||
+           key == "cf-connecting-ip" || key == "proxy-connection" || key == "proxy-authorization" { return .None }
+        let v = pair.after.trim()
+        seen.push(key.clone())
+        match key {
+            "host" => r.host = v,
+            "origin" => r.origin = v,
+            "x-hemofiles" => r.marker = v,
+            "range" => r.range = v,
+            "content-length" => {
+                let .Some(n) = number(v) else { return .None }
+                r.length = n
+            },
+            "cookie" => {
+                for item in v.split(";") {
+                    let part = item.trim()
+                    if part.starts_with("hemofiles=") {
+                        if !r.cookie.is_empty() || part.len() == 10 { return .None }
+                        r.cookie = part[10..].clone()
+                    }
+                }
+            },
+            "transfer-encoding" | "expect" => return .None,
+            _ => ()
+        }
+    }
+    if r.method == "POST" && !seen.contains("content-length") { return .None }
+    .Some(r)
+}
+
+priv struct Session {
+    open: bool = false
+    peer: u32 = 0
+    index: FolderIndex = FolderIndex {}
+    id: str = ""
+    expires: u64 = 0
+    reset: u64 = 0
+    failures: u64 = 0
+}
+
+priv fn same(a: str, b: str) -> bool {
+    if a.is_empty() || a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() { diff |= a.byte(i) ^ b.byte(i) }
+    diff == 0
+}
+
+priv fn gate(req: Request, host: str, session: Session) -> Option<Reply> needs { std.sys.Clock } {
+    if req.host != host { return .Some(problem(403,"Invalid host")) }
+    if req.origin != "" && req.origin != "http://$host" { return .Some(problem(403,"Invalid origin")) }
+    if req.method == "POST" {
+        if req.origin != "http://$host" || req.marker != "1" { return .Some(problem(403,"Invalid origin or marker")) }
+    } else if req.method != "GET" { return .Some(problem(405,"Method unavailable")) }
+    if session.open {
+        // Only a peer checked by the LAN or Tailscale listener gets here with a nonzero address.
+        if req.peer == 0 && req.route != "/healthz" { return .Some(problem(403,"Private network only")) }
+        if req.route == "/api/login" || req.route == "/api/logout" { return .Some(problem(404,"Unknown action")) }
+    } else if req.route.starts_with("/api/") && !(req.method == "POST" && req.route == "/api/login") {
+        if req.peer != session.peer || session.expires <= std.sys.Clock.now() || !same(req.cookie, session.id) {
+            return .Some(problem(401,"Sign in required"))
+        }
+    }
+    let limit: u64 = if req.method == "POST" && req.route == "/api/upload" { 9223372036854775807 } else { 16384 }
+    if req.length > limit { return .Some(problem(413,"Request too large")) }
+    .None
+}
+
+@derive(std.Json)
+priv struct Login { token: str }
+
+@derive(std.Json)
+priv struct LocalLogin { username: str, password: str }
+
+priv fn session_header(id: str) -> str {
+    let header = "Set-Cookie:"
+    header.push(" hemofiles=$id; Path=/api; HttpOnly; SameSite=Strict")
+    if id.is_empty() { header.push("; Max-Age=0") }
+    header.push("\r\n")
+    header
+}
+
+test "session round trip and expiry" {
+    let header = session_header("fixture")
+    assert header.contains("hemofiles=fixture; Path=/api;")
+    assert session_header("").contains("Max-Age=0")
+    assert parse("GET /api/volumes HTTP/1.1\r\nCookie: hemofiles=fixture") is .Some(r) && r.cookie == "fixture"
+}
+
+priv fn login(token: str, peer: u32, data: [u8], mut session: Session) -> Reply needs { Linux, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= session.reset {
+        session.reset = now + (if peer == 0 { 60_000_000_000 } else { 900_000_000_000 })
+        session.failures = 0
+    }
+    if session.failures >= 10 { return problem(429,"Too many failed attempts; try again later") }
+    if peer != 0 {
+        session.failures += 1
+        let input = std.json.decode_bytes<LocalLogin>(data) ?? return problem(400,"Invalid credentials format")
+        if Linux.password(input.username,input.password) != 1 { return problem(401,"Invalid username or password") }
+        session.failures -= 1
+    } else {
+        let input = std.json.decode_bytes<Login>(data) ?? return problem(400,"Invalid credentials format")
+        if !same(input.token,token) { session.failures += 1; return problem(401,"Invalid token") }
+    }
+    let bytes = std.sys.Random.bytes(32) ?? return problem(503,"Randomness unavailable")
+    clear_index(mut session.index)
+    Linux.revoke()
+    session.peer = peer
+    session.id = std.enc.hex_str(bytes)
+    session.expires = now+28_800_000_000_000
+    let r = ok()
+    r.extra = session_header(session.id)
+    r
+}
+
+priv fn asset(path: str, mime: str) -> Reply needs { std.sys.Fs } {
+    let body = std.sys.Fs.read_text(path) ?? return problem(404,"UI asset unavailable")
+    Reply { body, mime: mime.clone() }
+}
+
+priv fn dispatch(store: Store, token: str, mut session: Session, r: Request, data: [u8], client: std.os.Fd) -> Reply
+    needs { Linux, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if r.method == "POST" {
+        match r.route {
+            "/api/archive" => return media_pack(store,data),
+            "/api/login" => return login(token,r.peer,data,mut session),
+            "/api/logout" => {
+                Linux.revoke()
+                session.id = ""
+                session.expires = 0
+                clear_index(mut session.index)
+                let result = ok()
+                result.extra = session_header("")
+                return result
+            },
+            "/api/delete" | "/api/copy" | "/api/mkdir" | "/api/move" => return action(store,r.route,data,client),
+            _ => return problem(404,"Unknown action")
+        }
+    }
+    match r.route {
+        "/" => asset("web/index.html","text/html; charset=utf-8"),
+        "/hemocore/search.js" => asset("hemocore/search.js","text/javascript; charset=utf-8"),
+        "/hemocore/search.css" => asset("hemocore/search.css","text/css; charset=utf-8"),
+        "/app.js" => asset("web/app.js","text/javascript; charset=utf-8"),
+        "/style.css" => asset("web/style.css","text/css; charset=utf-8"),
+        "/healthz" => json("{\"status\":\"ok\"}"),
+        "/api/volumes" => capacity(store,session.open),
+        "/api/list" => browse_cached(store,r.path,"",false,mut session.index),
+        "/api/search" => {
+            if r.query.trim() == "" || r.query.len() > 255 { return problem(400,"Enter a search term") }
+            browse_cached(store,r.path,r.query,r.ranked,mut session.index)
+        },
+        "/api/inspect" => media_inspect(store,r.path),
+        "/api/preview" => media_preview(store,r.path),
+        "/api/download" => download(store,r.path,r.range),
+        _ => problem(404,"Unknown route")
+    }
+}
+test "strict header and query parsing" {
+    let head = "GET /api/list?path=HDD-Storage%2Fa+b HTTP/1.1\r\nHost: 127.0.0.1:1234"
+    assert parse(head) is .Some(r) && r.path == "HDD-Storage/a b"
+    assert parse("$head\r\nHOST: example.com") is .None
+    assert parse("$head\r\nTransfer-Encoding: chunked") is .None
+    assert parse("GET /?path=%ff HTTP/1.1\r\nHost: x") is .None
+}

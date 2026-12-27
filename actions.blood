@@ -1,0 +1,149 @@
+namespace hemofiles
+
+priv fn ok() -> Reply { json("{\"ok\":true}") }
+
+// Never publish a partially transferred file. O_TMPFILE drops the private
+// inode on close, including on errors, without cleanup by an untrusted name.
+priv fn create(store: Store, dest: str, client: std.os.Fd, prefix: [u8], length: u64) -> Reply
+    needs { Linux, std.sys.Net, std.sys.Clock } {
+    if !valid(dest,true) { return problem(400,"Invalid destination") }
+    let parts = dest.rsplit_once("/") ?? return problem(400,"Missing filename")
+    let parent = lookup(store,parts.before,1)
+    if parent < 0 { return problem(404,"Destination folder unavailable") }
+    defer Linux.close(parent)
+    let tmp = Linux.temp(parent)
+    if tmp < 0 { return problem(409,"Cannot create private file on destination") }
+    defer Linux.close(tmp)
+    let started = std.sys.Clock.now()
+    let buf = std.bytes.Bytes.new()
+    // Header reads can include the start (or all) of the raw body.
+    if Linux.write(tmp,prefix) != prefix.len().to_i64() { return problem(507,"Upload write failed") }
+    let left = length-prefix.len()
+    while left > 0 {
+        // Allow 20 seconds of slack, then require 64 KiB/s on average.
+        let elapsed = std.sys.Clock.now()-started
+        if elapsed > 28_800_000_000_000 || elapsed/1_000_000_000 > 20+(length-left)/65536 {
+            return problem(408,"Upload timed out")
+        }
+        buf.clear()
+        let n = std.sys.Net.recv_upto(client,mut buf,std.num.min(left,65536)) ?? return problem(408,"Upload interrupted")
+        if n == 0 { return problem(400,"Incomplete upload") }
+        if Linux.write(tmp,buf.view_range(0,n)) != n.to_i64() { return problem(507,"Upload write failed") }
+        left -= n
+    }
+    if Linux.sync(tmp) != 0 { return problem(507,"File sync failed") }
+    // A long transfer may outlive a directory rename or permission change.
+    if !online(store) || !still(store,parts.before,parent) { return problem(409,"Destination changed") }
+    if Linux.disconnected(client.borrow().raw_fd()) != 0 { return problem(400,"Transfer cancelled") }
+    if Linux.link(tmp,parent,parts.after) != 0 { return problem(409,"Destination exists or unavailable") }
+    if Linux.sync(parent) != 0 { return problem(507,"Published; durability uncertain") }
+    ok()
+}
+
+@derive(std.Json)
+priv struct Action { path: str, to: Option<str>, confirm: Option<bool> }
+
+priv fn action(store: Store, route: str, data: [u8], client: std.os.Fd) -> Reply
+    needs { Linux, std.sys.Clock, std.sys.Random } {
+    let doc = std.json.decode_bytes<Action>(data) ?? return problem(400,"Invalid action body")
+    let path = doc.path.clone()
+    if !valid(path,true) { return problem(400,"Invalid path or protected volume") }
+    let a = path.rsplit_once("/") ?? return problem(400,"Missing filename")
+    let fd = lookup(store,a.before,1)
+    if fd < 0 { return problem(404,"Parent unavailable") }
+    defer Linux.close(fd)
+    if route != "/api/copy" && Linux.permit(fd,1) == 0 { return problem(403,"Read-only parent") }
+    if route == "/api/mkdir" {
+        if Linux.mkdir(fd,a.after) != 0 { return problem(409,"Folder exists or cannot be created") }
+        return ok()
+    }
+    let child = Linux.open(fd,a.after,0,0)
+    if child < 0 { return problem(404,"Source unavailable") }
+    defer Linux.close(child)
+    let info = [0i64; 8]
+    if !inspect(store,child,mut info) { return problem(403,"Unsafe source") }
+    if route != "/api/copy" && info[7] == 0 { return problem(403,"Read-only source") }
+    if route == "/api/delete" {
+        if !(doc.confirm is .Some(true)) { return problem(400,"Explicit confirmation required") }
+        if Linux.unlink(fd,a.after,if info[0] == 2 { 1 } else { 0 }) != 0 {
+            return problem(409,"Cannot delete: folder not empty or permission denied")
+        }
+        return ok()
+    }
+    let .Some(to) = doc.to else { return problem(400,"Missing destination") }
+    if !valid(to,true) { return problem(400,"Invalid destination") }
+    if route != "/api/copy" && route != "/api/move" { return problem(404,"Unknown action") }
+    let b = to.rsplit_once("/") ?? return problem(400,"Missing destination name")
+    let dest = lookup(store,b.before,1)
+    if dest < 0 { return problem(404,"Destination folder unavailable") }
+    defer Linux.close(dest)
+    if Linux.permit(dest,1) == 0 { return problem(403,"Read-only destination") }
+    if route == "/api/copy" || path.split("/")[0] != to.split("/")[0] {
+        return transfer(store,path,to,fd,child,dest,route == "/api/move",client.borrow().raw_fd())
+    }
+    if Linux.rename(fd,a.after,dest,b.after) != 0 {
+        return problem(409,"Move unavailable: conflict, permission denied or different filesystem")
+    }
+    ok()
+}
+
+@derive(Copy)
+priv struct Span { start: u64, end: u64 }
+
+priv fn number(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 20 { return .None }
+    for c in s.chars() { if c < '0' || c > '9' { return .None } }
+    .Some(std.text.parse_u64(s) ?? return .None)
+}
+
+priv fn interval(header: str, size: u64) -> Option<Span> {
+    if size == 0 || !header.starts_with("bytes=") { return .None }
+    let pair = header[6..].split_once("-") ?? return .None
+    if pair.before == "" {
+        let .Some(n) = number(pair.after) else { return .None }
+        if n == 0 { return .None }
+        return .Some(Span { start: size.saturating_sub(n), end: size-1 })
+    }
+    let .Some(first) = number(pair.before) else { return .None }
+    let .Some(last) = if pair.after == "" { Option.Some(size-1) } else { number(pair.after) } else { return .None }
+    if first >= size || last < first { return .None }
+    .Some(Span { start: first, end: std.num.min(size-1,last) })
+}
+
+priv fn download(store: Store, path: str, range: str) -> Reply needs { Linux } {
+    let info = [0i64; 8]
+    let fd = open_file(store,path,mut info)
+    if fd < 0 { return problem(404,"File unavailable") }
+    let length = info[1].to_u64()
+    let parts = path.split("/")
+    let name = ""
+    std.enc.push_percent(mut name,parts[parts.len()-1],.Component)
+    let r = Reply { file: fd, mime: "application/octet-stream", length,
+        extra: "Accept-Ranges: bytes\r\nContent-Disposition: attachment; filename*=UTF-8''$name\r\n" }
+    if range != "" {
+        let .Some(span) = interval(range,length) else {
+            Linux.close(fd)
+            let err = problem(416,"Unsatisfiable range")
+            err.extra = "Content-Range: bytes */$length\r\n"
+            return err
+        }
+        r.status = 206
+        r.offset = span.start
+        r.length = span.end-span.start+1
+        r.extra.push("Content-Range: bytes ${span.start}-${span.end}/$length\r\n")
+    }
+    r
+}
+
+test "single byte ranges" {
+    assert interval("bytes=-5",3) is .Some(a) && a.start == 0 && a.end == 2
+    assert interval("bytes=1-",3) is .Some(b) && b.start == 1 && b.end == 2
+    assert interval("bytes=3-",3) is .None
+    assert interval("bytes=0-1,3-4",5) is .None
+    assert interval("bytes=-0",5) is .None
+}
+test "actions require one complete document" {
+    assert (try std.json.decode<Action>("{\"path\":\"x\"}")).ok() is .Some(a) && a.confirm is .None
+    assert (try std.json.decode<Action>("{\"path\":\"x\",\"confirm\":true} false")).ok() is .None
+    assert (try std.json.decode<Action>("{\"path\":\"x\",\"confirm\":\"true\"}")).ok() is .None
+}

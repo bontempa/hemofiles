@@ -1,0 +1,251 @@
+namespace hemofiles
+
+priv fn send(fd: std.os.Fd, r: Reply) needs { Linux, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    defer { if r.file >= 0 { Linux.close(r.file) } }
+    let n = if r.file >= 0 { r.length } else if !r.binary.is_empty() { r.binary.len() } else { r.body.len() }
+    let reason = match r.status {
+        200 => "OK", 206 => "Partial Content", 401 => "Unauthorized", 403 => "Forbidden",
+        404 => "Not Found", 409 => "Conflict", 413 => "Payload Too Large", 416 => "Range Not Satisfiable",
+        429 => "Too Many Requests", 503 => "Service Unavailable", _ => "Error"
+    }
+    let head = "HTTP/1.1 ${r.status} $reason\r\nContent-Type: ${r.mime}\r\nContent-Length: $n\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n${r.extra}\r\n"
+    std.sys.Net.send(fd,head)?
+    if !r.binary.is_empty() { std.sys.Net.send(fd,r.binary)?; return }
+    if r.file < 0 { std.sys.Net.send(fd,r.body)?; return }
+    std.sys.Net.set_nonblocking(fd,true)?
+    let buf = std.bytes.Bytes.new()
+    buf.resize(65536,0)
+    let at: u64 = 0
+    let started = std.sys.Clock.now()
+    while at < n && std.sys.Clock.now()-started < 28_800_000_000_000 {
+        let size = std.num.min(n-at,65536)
+        let got = Linux.read(r.file,mut buf.slice_mut(0,size),r.offset+at)
+        if got <= 0 { return }
+        let sent: u64 = 0
+        while sent < got.to_u64() {
+            if Linux.writable(fd.borrow().raw_fd()) == 0 { return }
+            let wrote = std.sys.Net.send_vectored2(fd,buf.view_range(sent,got.to_u64()),b"")?
+            if wrote == 0 { return }
+            sent += wrote
+        }
+        at += got.to_u64()
+    }
+}
+
+priv struct Network {
+    ip: str = "127.0.0.1"
+    device: str = ""
+    prefix: u32 = 0
+    cache: str = ""
+    open: bool = false
+    tailnet: str = ""
+    name: str = ""
+    devices: str = ""
+}
+
+priv struct Sockets { app: i32, health: i32 = -1, tailnet: i32 = -1 }
+
+priv fn authority(name: str, port: u16) -> str { if port == 80 { name.clone() } else { "$name:$port" } }
+
+priv fn serve(fd: std.os.Fd, listeners: Sockets, peer: u32, probe: bool, hosts: Vec<str>, store: Store, token: str, mut session: Session)
+    needs { Linux, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if Linux.timeout(fd.borrow().raw_fd()) != 0 { return }
+    let buf = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    let end: u64 = 0
+    loop {
+        let from = buf.len().saturating_sub(3)
+        if std.sys.Net.recv_upto(fd,mut buf,8192)? == 0 { return }
+        end = std.bytes.find(buf,from,buf.len(),"\r\n\r\n")
+        if end > 16384 || std.sys.Clock.now()-start > 5_000_000_000 {
+            send(fd,problem(400,"Request headers exceed limits"))?
+            return
+        }
+        if end < buf.len() { break }
+    }
+    let text = buf.to_str_range(0,end) ?? ""
+    let .Some(req) = parse(text) else { send(fd,problem(400,"Malformed request"))?; return }
+    req.peer = peer
+    if (probe && (req.route != "/healthz" || req.method != "GET")) || (peer != 0 && req.route == "/healthz") {
+        send(fd,problem(404,"Unknown route"))?
+        return
+    }
+    let host = if hosts.contains(req.host) { req.host.clone() } else { hosts[0].clone() }
+    if gate(req,host,session) is .Some(err) { send(fd,err)?; return }
+    if req.route.starts_with("/api/") && req.route != "/api/logout" && !online(store) {
+        send(fd,problem(503,"Volume changed; restart after checking mounts"))?
+        return
+    }
+    let write = req.method == "POST" && (req.route == "/api/upload" || req.route == "/api/copy" || req.route == "/api/move")
+    let stream = req.method == "GET" && req.route == "/api/download"
+    let mutation = req.method == "POST" && (req.route == "/api/mkdir" || req.route == "/api/delete")
+    let job = if write || stream || mutation { Linux.job(listeners.app,listeners.health,listeners.tailnet,if stream { 2 } else if write { 1 } else { 0 }) } else { 0 }
+    if job < 0 { send(fd,problem(503,"Transfer busy; retry later"))?; return }
+    if job == 2 { return }
+    defer { if job == 1 { Linux.finish() } }
+    let body = end+4
+    if buf.len()-body > req.length { send(fd,problem(400,"Unexpected body"))?; return }
+    if req.method == "POST" && req.route == "/api/upload" {
+        send(fd,create(store,req.path,fd,buf.view_range(body,buf.len()),req.length))?
+        return
+    }
+    let need = body+req.length
+    while buf.len() < need {
+        let pending = need-buf.len()
+        if std.sys.Clock.now()-start > 20_000_000_000 || std.sys.Net.recv_upto(fd,mut buf,pending)? == 0 { return }
+    }
+    send(fd,dispatch(store,token,mut session,req,buf.view_range(body,need),fd))?
+}
+
+priv fn close_all(store: Store) needs { Linux } {
+    for disk in store.disks { Linux.close(disk) }
+}
+
+priv fn close_listeners(move sockets: Vec<std.os.Fd>) needs { std.sys.Net } {
+    for fd in move sockets { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn run(root: str, file: str, port: u16, persist: bool, mounted: bool, net: Network) -> u8
+    needs { Linux, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let lan = net.prefix != 0
+    if lan && (!mounted || Linux.lan(-1,net.device,net.ip,net.prefix,0) != 1) {
+        std.sys.Stdio.eprintln("Require matching private IPv4 address, active Ethernet interface and prefix")
+        return 1
+    }
+    // Without a login there is no private file to pin or to hide from browsing.
+    let key = if net.open { Linux.open(-1,root,1,0) } else { Linux.open(-1,file,0,0) }
+    if key < 0 { std.sys.Stdio.eprintln("Cannot open credential file"); return 1 }
+    defer Linux.close(key)
+    let meta = [0i64; 8]
+    if !net.open && (Linux.stat(key,mut meta) != 0 || meta[0] != 1 || meta[3] != 1 || meta[4] % 64 != 0 || meta[1] < 32 || meta[1] > 1024) {
+        std.sys.Stdio.eprintln("Require a private regular credential file")
+        return 1
+    }
+    let parent = Linux.open(-1,root,1,0)
+    if parent < 0 { std.sys.Stdio.eprintln("Cannot open root"); return 1 }
+    defer Linux.close(parent)
+    let store = Store { parent, disks: [], token_dev: meta[5], token_ino: meta[6] }
+    defer close_all(store)
+    for name in volumes() {
+        let disk = Linux.open(parent,name,1,1)
+        if disk < 0 { std.sys.Stdio.eprintln("Missing or unsafe volume: $name"); return 1 }
+        store.disks.push(disk)
+    }
+    if Linux.roots(parent,key,store.disks[0],store.disks[1],store.disks[2],if mounted { 1 } else { 0 }) != 0 {
+        std.sys.Stdio.eprintln("Unsafe mount layout: --mounted requires three independent data devices and separate state")
+        return 1
+    }
+    let reader = if net.open { -1 } else { Linux.reader(key) }
+    if reader < 0 && !net.open { return 1 }
+    defer { if reader >= 0 { Linux.close(reader) } }
+    let token = ""
+    if net.open {
+        std.sys.Stdio.eprintln("No sign-in: every device on ${net.device} and ${if net.devices.is_empty() { "no" } else { "each listed" }} Tailscale device can read and change these volumes")
+    } else if lan {
+        if Linux.credentials(reader) != 1 { std.sys.Stdio.eprintln("Invalid private login file"); return 1 }
+    } else {
+        let buf = std.bytes.Bytes.new()
+        buf.resize(meta[1].to_u64(),0)
+        if Linux.read(reader,mut buf.slice_mut(0,meta[1].to_u64()),0) != meta[1] { return 1 }
+        token = (buf.to_str() ?? "").trim()
+        if token.len() < 32 || token.contains("\n") { std.sys.Stdio.eprintln("Invalid token"); return 1 }
+    }
+    let cache = if persist { Linux.cache(parent,store.disks[0],store.disks[1],store.disks[2],net.cache) } else { -1 }
+    defer { if cache >= 0 { Linux.close(cache) } }
+    if persist {
+        if cache < 0 { std.sys.Stdio.eprintln("Require separate unlocked private cache (0700)"); return 1 }
+        store.cache = "/proc/self/fd/$cache/."
+        if !cache_ready(store.cache) { std.sys.Stdio.eprintln("Cannot open index database"); return 1 }
+    }
+    let sockets: Vec<std.os.Fd> = Vec.with_capacity(3)
+    defer close_listeners(move sockets)
+    let addr = std.sys.SocketAddr.parse_ip(net.ip,port) ?? return 1
+    let listener = std.sys.Net.listen(addr,std.sys.ListenOptions {}) ?? return 1
+    sockets.push(move listener)
+    let fds = Sockets { app: sockets[0].borrow().raw_fd() }
+    if lan {
+        if Linux.lan(fds.app,net.device,net.ip,net.prefix,1) != 1 { return 1 }
+        let local = std.sys.Net.listen(std.sys.SocketAddr.localhost(port),std.sys.ListenOptions {}) ?? return 1
+        sockets.push(move local)
+        fds.health = sockets[1].borrow().raw_fd()
+    }
+    let hosts: Vec<Vec<str>> = [[authority(net.ip,port)],[authority("127.0.0.1",port)],[authority(net.tailnet,port)]]
+    if !net.tailnet.is_empty() {
+        // Accepts connections whenever Tailscale is up; it may start later or restart.
+        fds.tailnet = Linux.tailnet_listen(net.tailnet,net.devices,port.to_u32())
+        if fds.tailnet < 0 { std.sys.Stdio.eprintln("Require Tailscale IPv4 addresses and a free port"); return 1 }
+        sockets.push(std.os.from_raw(fds.tailnet))
+        hosts[2].push(authority(net.name,port))
+        hosts[2].push(authority(net.name.split(".")[0],port))
+    }
+    std.sys.Stdio.eprintln("Hemofiles http://${hosts[0][0]}")
+    let session = Session { open: net.open }
+    loop {
+        let index = Linux.poll(fds.app,fds.health,fds.tailnet)
+        if index < 0 { return 1 }
+        let client = std.sys.Net.accept(sockets[index.to_u64()]) ?? continue
+        defer std.sys.Net.close_quiet(move client)
+        let raw = client.borrow().raw_fd()
+        let peer: u32 = 0
+        if lan && index == 0 {
+            peer = Linux.lan(raw,net.device,net.ip,net.prefix,2)
+            if peer == 0 { continue }
+        } else if index == 2 {
+            peer = Linux.tailnet_peer(raw,net.tailnet,net.devices)
+            if peer == 0 { continue }
+        } else if Linux.local(raw) != 1 { continue }
+        serve(client,fds,peer,index == 1,hosts[index.to_u64()],store,token,mut session) ?? ()
+    }
+}
+
+priv fn private_path(path: str, root: str) -> bool {
+    if path.len() < 2 || !path.starts_with("/") || path == root || (root != "" && path.starts_with("$root/")) { return false }
+    let rest = path[1..].clone()
+    for part in rest.split("/") { if part == "" || part == "." || part == ".." { return false } }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Linux } {
+        let given = std.os.args()
+        // Same positions as the login profile, with an empty credential path.
+        let open = given.len() > 2 && given[2] == "--passwordless"
+        let args: Vec<str> = []
+        // Last, and only without a login: --tailscale ADDRESS NAME DEVICE,DEVICE
+        let end = given.len()
+        let tailnet = open && end > 4 && given[end-4] == "--tailscale"
+        if tailnet { end -= 4 }
+        for i in 0..end {
+            args.push(given[i].clone())
+            if open && i == 2 { args.push("") }
+        }
+        if args.len() < 6 || args[0] != "--root" || args[4] != "--port" { return 2 }
+        let .Some(port) = number(args[5]) else { return 2 }
+        if port < 1 || port > 65535 { return 2 }
+        if open || args[2] == "--login-file" {
+            if (args.len() != 14 && args.len() != 16) || args[6] != "--mounted" || args[7] != "--lan" ||
+               args[8] != "--interface" || args[10] != "--ip" || args[12] != "--prefix" ||
+               !private_path(args[1],"") || (!open && !private_path(args[3],args[1])) { return 2 }
+            let .Some(prefix) = number(args[13]) else { return 2 }
+            if prefix < 16 || prefix > 30 || args[13].len() != 2 { return 2 }
+            let net = Network { device: args[9].clone(), ip: args[11].clone(), prefix: prefix.to_u32(), open }
+            if args.len() == 16 {
+                if args[14] != "--cache-dir" || !private_path(args[15],args[1]) || args[3].starts_with("${args[15]}/") { return 2 }
+                net.cache = args[15].clone()
+            }
+            if tailnet {
+                net.tailnet = given[end+1].clone()
+                net.name = given[end+2].clone()
+                net.devices = given[end+3].clone()
+                if !net.name.contains(".") || net.name != std.text.ascii_lower_str(net.name) { return 2 }
+            }
+            return run(args[1],args[3],port.to_u16(),args.len() == 16,true,net)
+        }
+        if args[2] != "--token-file" || args.len() > 8 { return 2 }
+        let persist = args.len() >= 7 && args[6] == "--persist"
+        let mounted = args.len() >= 7 && args[args.len()-1] == "--mounted"
+        if args.len() == 8 && !(persist && mounted) { return 2 }
+        if args.len() == 7 && !persist && !mounted { return 2 }
+        run(args[1],args[3],port.to_u16(),persist,mounted,Network {})
+    }
+}
