@@ -38,6 +38,8 @@ async function exercise(browser,width) {
     if(process.env.SCREENSHOTS) await page.screenshot({path:`${process.env.SCREENSHOTS}/grep-${width}.png`,fullPage:true});
     await page.check('#fuzzy');
     await page.waitForURL(/fuzzy=1/);
+    // The hash changes before the response restores the query and mode.
+    await page.locator('#matches', {hasText:'Fuzzy results for “h.llo”'}).waitFor();
     assert(!await page.isVisible('#regex'));
     await page.fill('#query','missing');
     await page.check('#inside');
