@@ -120,7 +120,7 @@ with ExitStack() as stack:
         run('ip','addr','add',ip,'dev','phone')
     run(*enter,'ip','route','add','10.20.8.0/24','dev','eth0')
     runtime=base/'app'; runtime.mkdir()
-    for name in ['hemofiles','web/app.js','web/style.css','web/index.html','hemocore/search.js','hemocore/search.css']:
+    for name in ['hemofiles','web/app.js','web/style.css','web/index.html','hemocore/search.js','hemocore/search.css','hemocore/ui.css','hemocore/ui.js']:
         (runtime/name).parent.mkdir(exist_ok=True)
         shutil.copy2(name,runtime/name)
     for name in h.VOLUMES: mount(base/name)

@@ -129,8 +129,15 @@ class Hemofiles(unittest.TestCase):
             self.assertTrue(200 <= code < 300, f'{detail}: {data[:150]!r}')
         return response, data
 
-    def login(self):
-        h, _ = self.call('login', post={'token': self.token}, authenticated=False)
+    def test_theme_cookie(self):
+        theme = 'hemo_theme=light'
+        self.call('volumes', headers={'Cookie': theme}, reject=True, status=401)
+        session = self.login(headers={'Cookie': theme})
+        for cookies in (f'{theme}; {session}', f'{session}; {theme}'):
+            self.call('volumes', headers={'Cookie': cookies}, status=200)
+
+    def login(self, headers=None):
+        h, _ = self.call('login', post={'token': self.token}, authenticated=False, headers=headers)
         cookies = SimpleCookie()
         for header in h.get_all('Set-Cookie', []):
             cookies.load(header)

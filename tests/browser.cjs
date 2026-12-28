@@ -1,5 +1,5 @@
 // Run with Node 22+, playwright-core on NODE_PATH, and CHROMIUM set to Chrome's path.
-// Optional: SCREENSHOTS points to an existing output directory outside the checkout.
+// Optional: SHOTS saves the responsive matrix; SCREENSHOTS points to an existing output directory outside the checkout.
 'use strict';
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright-core');
@@ -50,6 +50,10 @@ async function workflow(browser, origin, token, root, width) {
   try {
     await page.goto(origin);
     await wait('#login');
+    await click('#theme');
+    assert.equal(await page.getAttribute('html','data-theme'), 'dark');
+    await click('#theme');
+    assert.equal(await page.getAttribute('html','data-theme'), 'light');
     await page.fill('#token', token);
     await click('#login button');
     await wait('#volumes a');
@@ -106,6 +110,7 @@ async function workflow(browser, origin, token, root, width) {
       }
     }
     await page.reload();
+    assert.equal(await page.getAttribute('html','data-theme'), 'light');
     await wait(row('Night sky.jpg'));
     assert(await toggle.isChecked());
     await click('[data-sort=name]');
@@ -137,7 +142,7 @@ async function workflow(browser, origin, token, root, width) {
     assert(!fs.existsSync(join(dir, name)));
     assert.deepEqual(fs.readFileSync(join(dir, renamed)), data);
     await select(renamed);
-    await confirm('copy', '#notice:has-text("Copy complete")', 'SSD-Storage');
+    await confirm('copy', '.hc-toast:has-text("Copy complete")', 'SSD-Storage');
     assert.deepEqual(fs.readFileSync(join(root, 'SSD-Storage', renamed)), data);
     await click('#volumes a:has-text("SSD-Storage")');
     await wait('#crumbs a:text-is("SSD-Storage")');
@@ -160,7 +165,7 @@ async function workflow(browser, origin, token, root, width) {
     const [sibling] = await Promise.all([context.waitForEvent('page'), click('#browseAgain')]);
     await sibling.waitForSelector(row(folder));
     await sibling.close();
-    await confirm(null, '#notice:has-text("Copy complete")', 'eMMC-Storage');
+    await confirm(null, '.hc-toast:has-text("Copy complete")', 'eMMC-Storage');
     assert(fs.statSync(join(root,'eMMC-Storage',folder)).isDirectory());
     await select(folder);
     await click('#delete');
@@ -197,6 +202,102 @@ async function workflow(browser, origin, token, root, width) {
   } finally { await context.close(); }
 }
 
+async function responsive(browser, origin, token, disk, theme) {
+  const context = await browser.newContext({ colorScheme: theme === 'dark' ? 'light' : 'dark' });
+  try {
+    await context.addCookies([{name:'hemo_theme', value:theme, url:origin}]);
+    const login = await context.request.post(origin + '/api/login', {
+      headers: { Origin: origin, 'X-Hemofiles': '1' }, data: { token }
+    });
+    assert(login.ok());
+    const page = await context.newPage(), errors = [];
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Accessibility.enable');
+    page.setDefaultTimeout(8000);
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+    const row = name => page.locator(`tbody tr:has(bdi:text-is("${name}"))`);
+    for (const width of [320,390,680,681,940,1100,1440]) {
+      const tag = `${theme}-${width}`;
+      async function check(state) {
+        const fits = await page.evaluate(() => {
+          const header = document.querySelector('.hc-top');
+          const parts = [...header.querySelectorAll('.hc-brand,#query,label:not([hidden]),button,#connection')];
+          const boxes = parts.map(el => el.getBoundingClientRect());
+          return document.documentElement.scrollWidth <= innerWidth &&
+            header.offsetHeight === parseInt(getComputedStyle(header).getPropertyValue('--top')) + 1 &&
+            boxes.every((a,i) => a.width > 0 && a.left >= 0 && a.right <= innerWidth &&
+              boxes.slice(i+1).every(b => a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top)) &&
+            [...document.querySelectorAll('#actions,dialog[open]')].every(el => el.scrollWidth <= el.clientWidth);
+        });
+        assert(fits, `${state}-${tag} overflow or collision`);
+        assert.deepEqual(errors, [], tag);
+        if (process.env.SHOTS && [390,1440].includes(width) && ['browse','selected','preview'].includes(state)) {
+          await page.screenshot({path:join(process.env.SHOTS, `${state}-${tag}.png`)});
+        }
+      }
+      const name = 'Atlas.md', renamed = 'Journal.md';
+      const story = '# Atlas of the night sky\n\n## Observing notes\n\nThe moon rose behind the pines just after dusk.\n\n- North ridge: clear skies\n- Lake trail: light mist\n- Observatory: open until midnight\n';
+      fs.writeFileSync(join(disk,name), story);
+      await page.goto('about:blank');
+      await page.setViewportSize({width,height:width <= 680 ? 844 : 900});
+      await page.goto(origin);
+      await row(name).waitFor();
+      assert.equal(await page.getAttribute('html','data-theme'), theme);
+      await page.waitForSelector('#connection:text-is("Live")');
+      await check('browse');
+      if (width === 390 || width === 1440) {
+        await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+        const {nodes} = await cdp.send('Accessibility.getFullAXTree');
+        const controls = new Map(nodes.filter(n => !n.ignored && n.name?.value).map(n => [n.backendDOMNodeId,n.role.value]));
+        const {root} = await cdp.send('DOM.getDocument');
+        for (const [selector,role] of [['tbody input','checkbox'],['tbody a','link']]) {
+          const {nodeIds} = await cdp.send('DOM.querySelectorAll',{nodeId:root.nodeId,selector});
+          assert(nodeIds.length > 0);
+          for (const nodeId of nodeIds) {
+            const {node} = await cdp.send('DOM.describeNode',{nodeId});
+            assert.equal(controls.get(node.backendNodeId),role, `${tag}: missing or unnamed ${role}`);
+          }
+        }
+      }
+      await row(name).locator('label').click();
+      await page.waitForSelector('tbody tr.selected');
+      await page.mouse.move(0,0);
+      if (width <= 680) await row(name).evaluate(el => el.scrollIntoView({block:'center'}));
+      else await page.evaluate(() => scrollTo(0,0));
+      await check('selected');
+      await page.click('#preview');
+      await page.waitForSelector('#viewBody:has-text("North ridge")');
+      await check('preview');
+      await page.click('#viewer button');
+      await page.click('#rename');
+      await page.fill('#field input', renamed);
+      await check('rename');
+      await page.click('#accept');
+      await row(renamed).waitFor();
+      assert(!fs.existsSync(join(disk,name)));
+      assert.equal(fs.readFileSync(join(disk,renamed),'utf8'), story);
+      await row(renamed).locator('label').click();
+      await page.click('#delete');
+      await check('delete');
+      await page.click('#cancel');
+      assert(fs.existsSync(join(disk,renamed)));
+      await page.click('#delete');
+      await page.click('#accept');
+      await page.waitForSelector('.hc-toast:has-text("Delete complete")');
+      assert(!fs.existsSync(join(disk,renamed)));
+      await page.keyboard.press('Control+k');
+      assert(await page.locator('#query').evaluate(el => el === document.activeElement));
+      await page.keyboard.type('Field notes');
+      await page.keyboard.press('Enter');
+      await row('Field notes.md').waitFor();
+      assert.equal(await page.locator('tbody tr').count(), 1);
+      await check('search');
+      console.log(`${tag}: PASS — layout, selection, preview, rename, delete cancel/accept, search`);
+    }
+  } finally { await context.close(); }
+}
+
 async function main() {
   const socket = net.createServer();
   socket.listen(0, host);
@@ -221,7 +322,7 @@ async function main() {
       fs.writeFileSync(join(disk, name), 'fixture');
       fs.truncateSync(join(disk, name), bytes);
     }
-    browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
+    browser = await chromium.launch({ executablePath: process.env.CHROMIUM, args:['--force-renderer-accessibility=complete'] });
     await new Promise(resolve => socket.close(resolve));
     child = spawn('./hemofiles', ['--root', root, '--token-file', key, '--port', port, '--persist'],
       { cwd, stdio: ['ignore', 'ignore', 'inherit'] });
@@ -233,6 +334,7 @@ async function main() {
       assert(n < 39, 'server not ready');
       await delay(50);
     }
+    for (const theme of ['dark','light']) await responsive(browser, origin, token, disk, theme);
     for (const width of [1366, 390]) await workflow(browser, origin, token, root, width);
   } finally {
     if (socket.listening) socket.close();

@@ -18,13 +18,13 @@ from test_acceptance import Hemofiles, HDD, REPO, HOST, stop, request
 
 class Media(Hemofiles):
     def test_media(self):
-        for suffix, mime in [('js', 'text/javascript'), ('css', 'text/css')]:
-            asset = 'hemocore/search.' + suffix
+        for asset, mime in [('hemocore/search.js', 'text/javascript'), ('hemocore/search.css', 'text/css'),
+                            ('hemocore/ui.js', 'text/javascript'), ('hemocore/ui.css', 'text/css')]:
             status, headers, body = request(self.port, 'GET', '/' + asset)
             self.assertEqual(status, 200)
             self.assertEqual(headers.get_content_type(), mime)
             self.assertEqual(body, (REPO / asset).read_bytes())
-        for source in ('', 'index.blood', 'SHA256SUMS', 'search.js/', '../package.blood'):
+        for source in ('', 'index.blood', 'SHA256SUMS', 'search.js/', 'ui.css/', 'ui.blood', '../package.blood'):
             self.assertEqual(request(self.port, 'GET', '/hemocore/' + source)[0], 404)
         disk = self.root / HDD
         files = {'first.txt': b'hello', 'été.bin': bytes(range(256)), 'empty': b''}

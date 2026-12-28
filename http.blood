@@ -208,6 +208,8 @@ priv fn dispatch(store: Store, token: str, mut session: Session, r: Request, dat
     }
     match r.route {
         "/" => asset("web/index.html","text/html; charset=utf-8"),
+        "/hemocore/ui.js" => asset("hemocore/ui.js","text/javascript; charset=utf-8"),
+        "/hemocore/ui.css" => asset("hemocore/ui.css","text/css; charset=utf-8"),
         "/hemocore/search.js" => asset("hemocore/search.js","text/javascript; charset=utf-8"),
         "/hemocore/search.css" => asset("hemocore/search.css","text/css; charset=utf-8"),
         "/app.js" => asset("web/app.js","text/javascript; charset=utf-8"),

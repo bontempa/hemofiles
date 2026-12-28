@@ -10,8 +10,8 @@ Do not run the two profiles against the same storage.
 ## Storage and process boundary
 
 * Review `hemofiles.service` as a template. It expects the release executable,
-  `web/`, `hemocore/search.{js,css}` and notices under `/opt/hemofiles`, owned
-  and maintained outside the service account. Give `hemofiles` no login,
+  `web/`, `hemocore/ui.{js,css}`, `hemocore/search.{js,css}` and notices under
+  `/opt/hemofiles`, owned and maintained outside the service account. Give `hemofiles` no login,
   capabilities, docker group, private keys or access to other app state. Grant
   only the required filesystem permissions; **never recursively chown disks**.
   Provision a dedicated random hex token (32 random bytes) in a new regular

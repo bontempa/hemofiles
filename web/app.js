@@ -1,33 +1,19 @@
 import { mountSearch } from '/hemocore/search.js';
 const $ = selector => document.querySelector(selector);
-const shapes = {
-  search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
-  refresh:'M20 9a8.5 8.5 0 1 0-1 8M20 4v5h-5', logout:'M10 3H3v18h7M8 12h13m-5-5 5 5-5 5',
-  add:'M3 19V5h7l2 3h9v11H3Zm9-8v5m-2.5-2.5h5', upload:'M12 16V3M7 8l5-5 5 5M3 15v6h18v-6',
-  download:'M12 3v13m-5-5 5 5 5-5M3 16v5h18v-5', drive:'M2 13l3-9h14l3 9v7H2v-7h20M6 16.5h1m3 0h1',
-  folder:'M2 19V4h8l3 3h9v12H2ZM2 10h20', go:'M4 12h16m-6-6 6 6-6 6', close:'M5 5l14 14M5 19 19 5',
-  file:'M5 2h9l5 5v15H5ZM14 2v6h5', document:'M5 2h9l5 5v15H5ZM9 12h6m-6 4h5',
+const {el,icon}=Hemo;
+Object.assign(Hemo.shapes, {
+  document:'M5 2h9l5 5v15H5ZM9 12h6m-6 4h5',
   image:'M3 3h18v18H3ZM3 16l5-5 5 5 3-3 5 5M15 8h1', video:'M2 5h14v14H2ZM16 10l6-4v12l-6-4',
   audio:'M9 17V5l11-2v13M9 17a3.5 3 0 1 1-7 0 3.5 3 0 1 1 7 0M20 16a3.5 3 0 1 1-7 0 3.5 3 0 1 1 7 0',
   archive:'M2 4h20v5H2Zm2 5v12h16V9m-11 4h6'
-};
-function icon(name) {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
-  svg.setAttribute('viewBox','0 0 24 24');
-  svg.setAttribute('aria-hidden','true');
-  svg.classList.add('icon');
-  const line = document.createElementNS(svg.namespaceURI,'path');
-  line.setAttribute('d',shapes[name]);
-  svg.append(line);
-  return svg;
-}
+});
 for (const node of document.querySelectorAll('[data-icon]')) node.prepend(icon(node.dataset.icon));
-function el(tag,text='',cls='') {
-  const node = document.createElement(tag);
-  node.textContent = text;
-  node.className = cls;
-  return node;
-}
+Hemo.tool($('#refresh'),'refresh','Refresh');
+Hemo.tool($('#logout'),'logout','Sign out');
+Hemo.tool($('#clear'),'close','Clear selection');
+Hemo.tool($('#search button'),'go','Search');
+Hemo.theme($('#theme'));
+Hemo.searchKey($('#query'));
 const dialog = $('dialog'), field = $('#field input'), selected = new Set();
 const dates = new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'});
 const numbers = new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
@@ -59,16 +45,15 @@ function kind(entry) {
   if (/^(txt|md|docx?|pdf|csv|json|log)$/.test(ext)) return 'document';
   return 'file';
 }
-function notice(text='',warn=false) {
+function notice(text='') {
   $('#notice').hidden=!text;
   $('#notice').textContent=text;
-  $('#notice').classList.toggle('warn',warn);
 }
 function signIn(message='') {
   request++; controller?.abort();
   viewer.close();
   dialog.close();
-  $('#workspace').hidden=$('#controls').hidden=$('#opening').hidden=true;
+  $('#workspace').hidden=$('#search').hidden=$('#refresh').hidden=$('#logout').hidden=$('#connection').hidden=true;
   $('#login').hidden=false;
   $('#authError').textContent=message;
   entries=[]; selected.clear(); path=query=$('#query').value='';
@@ -114,7 +99,7 @@ $('#login').onsubmit=async event=>{
 $('#logout').onclick=async()=>{
   $('#logout').disabled=true;
   try { await api('logout',{}); history.replaceState(null,'',location.pathname); signIn(); }
-  catch(error) { notice('Sign out failed. '+error.message,true); }
+  catch(error) { Hemo.toast('Sign out failed. '+error.message,true); }
   finally { $('#logout').disabled=false; }
 };
 function volumes(items) {
@@ -129,12 +114,12 @@ function volumes(items) {
     meter.setAttribute('aria-label',name+' used'); meter.hidden=!known;
     const info=el('small',known ? size(free)+' free' : 'Usage unavailable');
     if (known) info.append(el('span',' of '+size(total),'wide'));
-    link.append(icon('drive'),name,el('b',known ? used+'%' : '—'),meter,info);
+    link.append(icon('storage'),name,el('b',known ? used+'%' : '—'),meter,info);
     nav.append(link);
   }
 }
 function breadcrumbs() {
-  const bar=$('#crumbs'); bar.replaceChildren(icon('drive'));
+  const bar=$('#crumbs'); bar.replaceChildren(icon('storage'));
   const parts=path.split('/');
   parts.forEach((part,index)=>{
     if(index) bar.append(' / ');
@@ -143,7 +128,8 @@ function breadcrumbs() {
     bar.append(a);
   });
 }
-function state(text) {
+function state(text,failed=false) {
+  $('#state').className=failed?'hc-note':'hc-empty';
   $('#state').hidden=!text; $('#state').textContent=text;
 }
 function searchMode(match,text,pattern) {
@@ -191,7 +177,7 @@ async function follow(id) {
     }
   }
 }
-async function load(message='',warning=false) {
+async function load(message='') {
   if(busy) return;
   controller?.abort(); controller=new AbortController();
   const id=++request;
@@ -204,16 +190,17 @@ async function load(message='',warning=false) {
   if(changed) { selected.clear(); $('#query').value=q; window.scrollTo(0,0); }
   viewer.close();
   if(dialog.open) dialog.close();
-  $('#connection').textContent='Loading…'; $('#connection').className='pending';
+  $('#connection').hidden=false;
+  Hemo.status($('#connection'),'connecting');
   for(const button of document.querySelectorAll('[data-sort]')) button.disabled=true;
   $('#mkdir').disabled=$('#upload').disabled=$('#all').disabled=true;
   $('#stats').hidden=$('#actions').hidden=$('#context').hidden=true;
-  entries=[]; $('tbody').replaceChildren(); state(text?'Searching inside files…':q?'Searching…':'Loading files…'); notice(message,warning);
+  entries=[]; $('tbody').replaceChildren(); state(text?'Searching inside files…':q?'Searching…':'Loading files…'); notice(message);
   try {
     const result=await api('volumes',null,controller.signal);
     if(id!==request) return;
-    $('#opening').hidden=$('#login').hidden=true;
-    $('#controls').hidden=$('#workspace').hidden=false;
+    $('#login').hidden=true;
+    $('#search').hidden=$('#refresh').hidden=$('#workspace').hidden=false;
     $('#logout').hidden=!!result.open;
     path=next || result.volumes[0]?.name || ''; query=q; fuzzy=ranked=match; inside=text; regex=pattern;
     volumes(result.volumes); breadcrumbs();
@@ -228,12 +215,12 @@ async function load(message='',warning=false) {
     for(const p of selected) if(!visible.has(p)) selected.delete(p);
     $('#mkdir').disabled=$('#upload').disabled=!!query || !data.writable;
     render();
-    $('#connection').className=''; $('#connection').textContent='Connected';
+    Hemo.status($('#connection'),'live');
     if(pending) follow(id);
   } catch(error) {
     if(id!==request) return;
-    $('#connection').textContent='Unavailable'; $('#connection').className='pending';
-    state(error.message+' Refresh to retry.');
+    Hemo.status($('#connection'),'offline');
+    state(error.message+' Refresh to retry.',true);
     if($('#workspace').hidden) signIn(error.message+' Try signing in again.');
   }
 }
@@ -347,11 +334,12 @@ function showResult(route,result,file,id) {
     viewStatus.textContent=`SHA-256 · ${size(result.size)}`;
     const digest=el('pre',result.sha256,'digest'), button=el('button','Copy');
     button.onclick=async()=>{
-      try { await navigator.clipboard.writeText(result.sha256); button.textContent='Copied'; }
+      try { await navigator.clipboard.writeText(result.sha256); Hemo.toast('Copied'); }
       catch {
         const range=document.createRange(); range.selectNodeContents(digest);
         const selection=getSelection(); selection.removeAllRanges(); selection.addRange(range);
-        button.textContent=document.execCommand('copy') ? 'Copied' : 'Select and copy manually';
+        if(document.execCommand('copy')) Hemo.toast('Copied');
+        else button.textContent='Select and copy manually';
       }
     };
     viewBody.append(digest,button);
@@ -455,14 +443,13 @@ function row(entry) {
   let action;
   if(entry.dir) {
     name.href=url(entry.path); action=el('a','','link'); action.href=name.href;
-    action.append(icon('go')); action.title='Open '+entry.name;
+    action.append(icon('go')); Hemo.label(action,'Open '+entry.name);
   } else {
     name.href='/api/download?path='+encodeURIComponent(entry.path); name.download=entry.name;
     action=el('a','','link'); action.href=name.href; action.download=entry.name;
-    action.append(icon('download')); action.title='Download '+entry.name;
+    action.append(icon('download')); Hemo.label(action,'Download '+entry.name);
     name.setAttribute('aria-label',action.title);
   }
-  action.setAttribute('aria-label',action.title);
   for(const value of [label,name,type[0].toUpperCase()+type.slice(1),date,amount(entry)[0],action]) {
     const cell=el('td'); cell.append(value); tr.append(cell);
   }
@@ -514,9 +501,7 @@ $('#clearSearch').onclick=()=>{ location.hash=url(path); };
 window.onhashchange=()=>load();
 document.addEventListener('keydown',event=>{
   if(dialog.open || viewer.open || $('#workspace').hidden || event.isComposing) return;
-  if((event.key==='/' && event.target.tagName!=='INPUT') || ((event.ctrlKey || event.metaKey) && event.key==='k')) {
-    event.preventDefault(); $('#query').focus(); $('#query').select();
-  } else if(event.key==='Escape') {
+  if(event.key==='Escape') {
     if(event.target===$('#query')) { $('#query').value=''; if(query) location.hash=url(path); }
     else if(selected.size) $('#clear').click();
   }
@@ -540,7 +525,7 @@ function promptAction(op,files=[]) {
   if(op==='move') $('#hint').textContent+=' Across drives, the original stays in a .hf-recovery-… folder beside its old path until manually cleared.';
   $('#error').textContent=''; progress.hidden=true;
   const action=remove ? 'Delete permanently' : op==='mkdir' ? 'Create folder' : verbs[op];
-  button.textContent=action; button.className=remove ? 'danger' : 'primary';
+  button.textContent=action; button.className=remove ? 'hc-danger' : 'hc-primary';
   dialog.showModal();
   if(editing) {field.focus(); field.select();} else cancel.focus();
   $('#edit').onsubmit=async event=>{
@@ -580,7 +565,8 @@ function promptAction(op,files=[]) {
     if(failure && !done && new URLSearchParams(location.hash.slice(1)).get('path')===path) { $('#error').textContent=failure; return; }
     dialog.close(); selected.clear();
     const summary=failure ? `${done} of ${tasks.length} completed. Stopped at ${failure}` : `${verbs[op]} complete.`;
-    await load(summary+(recovery.length ? ' Originals retained: '+recovery.join('; ') : ''),!!failure);
+    if(!failure && !recovery.length) Hemo.toast(summary);
+    await load(recovery.length ? summary+' Originals retained: '+recovery.join('; ') : failure ? summary : '');
   };
 }
 for(const op of ['mkdir','copy','move','rename','delete']) $('#'+op).onclick=()=>promptAction(op);
