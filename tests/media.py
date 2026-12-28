@@ -1,7 +1,9 @@
 """python3 -B tests/media.py [--browser] after the release build.
-Requires Pillow; --browser also needs Node, playwright-core and CHROMIUM.
+Requires Pillow, zstd and lz4; --browser also needs Node, playwright-core and CHROMIUM.
 """
+import gzip
 import io
+import lzma
 import json
 import os
 import socket
@@ -84,10 +86,10 @@ class Media(Hemofiles):
             data = fixture(fmt, [('dir/', b''), ('dir/<img onerror=alert(1)>', b'hello')])
             self.assertTrue(json.loads(data)['entries'][0]['dir'])
         fixture('zip', [('bomb', bytes(1000000))], True)
-        fixture('zip', [(str(i), os.urandom(3*1024*1024)) for i in range(3)], True)
+        fixture('zip', [(str(i), os.urandom(3*1024*1024)) for i in range(11)], True)
         # Below the wire, per-entry and ratio caps; above the aggregate inflate cap.
         chunk = os.urandom(16384) * 192
-        fixture('zip', [(str(i), chunk) for i in range(3)], True)
+        fixture('zip', [(str(i), chunk) for i in range(22)], True)
         link = zipfile.ZipInfo('link')
         link.external_attr = 0o120777 << 16
         fixture('zip', [(link, b'outside')], True)
@@ -96,6 +98,25 @@ class Media(Hemofiles):
             item.type, item.linkname = tarfile.SYMTYPE, 'first.txt'
             a.addfile(item)
         read('link.tar', True)
+
+        def compress(cmd):
+            return lambda data: subprocess.check_output([cmd, '-qc'], input=data)
+
+        for suffix, encode in [('tgz', gzip.compress), ('tar.gz', gzip.compress),
+                               ('txz', lzma.compress), ('tar.xz', lzma.compress),
+                               ('tar.zst', compress('zstd')), ('tar.lz4', compress('lz4'))]:
+            name = 'packed.' + suffix
+            packed = encode((disk/'bundle.tar').read_bytes())
+            (disk/name).write_bytes(packed)
+            self.assertEqual(json.loads(read(name)[1]), json.loads(read('bundle.tar')[1]))
+            (disk/name).write_bytes(packed[:-6])
+            read(name, True)
+            (disk/name).write_bytes(encode((disk/'link.tar').read_bytes()))
+            read(name, True)
+            (disk/name).write_bytes(encode(bytes(1024*1024)))
+            read(name, True)
+        (disk/'limit.tgz').write_bytes(gzip.compress(os.urandom(750000) + bytes(67108864)))
+        read('limit.tgz', True)
         damaged = (disk/'bundle.zip').read_bytes().replace(b'hello', b'HELLO')
         (disk/'broken.zip').write_bytes(damaged)
         read('broken.zip', True)
@@ -115,11 +136,26 @@ class Media(Hemofiles):
             self.assertNotIn(b'<script>', wire)
             self.assertEqual(Image.open(io.BytesIO(wire)).size, (18, 11))
             read(name, True, 'preview', authenticated=False, status=401)
-        Image.new('1', (2049, 2048)).save(disk/'pixels.png')
+        for ext in ('webp', 'gif', 'bmp'):
+            name = 'picture.' + ext
+            Image.new('RGB', (48, 32), 'green').save(disk/name)
+            self.assertEqual(Image.open(io.BytesIO(read(name, route='preview')[1])).size, (48, 32))
+        (disk/'picture.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="40">'
+                                        '<rect width="64" height="40" fill="red"/></svg>')
+        headers, wire = read('picture.svg', route='preview')
+        self.assertEqual(headers['Content-Type'], 'image/png')
+        self.assertEqual(Image.open(io.BytesIO(wire)).convert('RGB').getpixel((12, 12)), (255, 0, 0))
+        Image.new('1', (8001, 5000)).save(disk/'pixels.png')
+        with (disk/'huge.png').open('wb') as f:
+            f.truncate(33554433)
+        read('huge.png', True, 'preview')
         for name in ('evil.svg', 'evil.png'):
             (disk/name).write_text('<svg onload="alert(1)"/>')
             read(name, True, 'preview')
         read('pixels.png', True, 'preview')
+        for text in ('not SVG', '<svg><rect>', '<svg><g></svg>', '<svg width="8000" height="8000"/>'):
+            (disk/'bad.svg').write_text(text)
+            read('bad.svg', True, 'preview')
         for name, source in [('escape.png', 'picture.png'), ('escape.zip', 'bundle.zip')]:
             (disk/name).symlink_to(disk/source)
             read(name, True, 'preview' if name.endswith('png') else 'inspect')

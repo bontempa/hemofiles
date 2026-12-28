@@ -182,14 +182,22 @@ async function load(message='',warning=false) {
     if($('#workspace').hidden) signIn(error.message+' Try signing in again.');
   }
 }
+const imageFile=/\.(png|jpe?g|webp|gif|bmp|svg)$/i;
+const archiveFile=/\.(zip|tar|tgz|txz|tar\.(gz|xz|zst|lz4))$/i;
+function textFile(file) {
+  return !imageFile.test(file) && !archiveFile.test(file) &&
+    !/\.(pdf|mp[34]|mkv|avi|ogg|flac|wav|mov|webm|heic|avif|tiff?|ico|bin|exe|so|db|sqlite|docx?|xlsx?|pptx?|7z|rar|gz|xz|zst|lz4)$/i.test(file);
+}
 function updateSelection() {
   const n=selected.size;
   $('#actions').hidden=!n; $('#count').textContent=`${n} selected`;
   $('#rename').disabled=n!==1;
   const includesFolder=entries.some(e=>selected.has(e.path) && e.dir);
   const one=n===1 && !includesFolder ? [...selected][0] : '';
-  $('#preview').hidden=!/\.(png|jpe?g)$/i.test(one);
-  $('#inspect').hidden=!/\.(zip|tar)$/i.test(one);
+  $('#preview').hidden=!one || !(imageFile.test(one) || textFile(one) || /\.pdf$/i.test(one));
+  $('#inspect').hidden=!archiveFile.test(one);
+  $('#checksum').hidden=!one;
+  $('#compare').hidden=n!==2 || includesFolder || ![...selected].every(textFile);
   $('#zip').disabled=$('#tar').disabled=includesFolder || n>64;
   $('#copy').disabled=false;
   $('#all').indeterminate=n>0 && n<entries.length;
@@ -200,8 +208,9 @@ function updateSelection() {
   if(locked) { $('#rename').disabled=true; $('#count').textContent+=' · Read-only'; }
 }
 const viewer=$('#viewer'), viewBody=$('#viewBody'), viewStatus=$('#viewStatus');
-let viewing=0, memberFilter;
+let viewing=0, memberFilter, viewRequest;
 function clearViewer() {
+  viewRequest?.abort();
   memberFilter?.destroy();
   memberFilter=undefined;
   viewBody.replaceChildren();
@@ -223,24 +232,119 @@ function openViewer(title) {
   $('#viewName').textContent=title;
   viewStatus.textContent='Loading…';
   clearViewer();
+  viewRequest=new AbortController();
   viewer.showModal();
   return ++viewing;
 }
-$('#preview').onclick=()=>{
-  const [file]=selected, id=openViewer(file);
-  const img=el('img'); img.alt=file; img.width=640; img.height=440;
-  img.onload=()=>{ if(id===viewing) viewStatus.textContent=`${img.naturalWidth} × ${img.naturalHeight} pixels`; };
-  img.onerror=()=>{
-    if(id!==viewing) return;
-    img.remove(); viewStatus.textContent='Cannot preview. Use a valid PNG or JPEG up to 4 MiB and 4,194,304 pixels.';
-  };
-  img.src='/api/preview?path='+encodeURIComponent(file);
-  viewBody.append(img);
-};
+async function viewerGet(route,file,other) {
+  const query=new URLSearchParams({path:file});
+  if(other) query.set('other',other);
+  const {signal}=viewRequest;
+  for(let retry=0;;retry++) {
+    const res=await fetch(`/api/${route}?${query}`,{signal,cache:'no-store',redirect:'error'});
+    if(res.status===503 && retry<3) {
+      await res.body.cancel();
+      await new Promise(resolve=>setTimeout(resolve,150*(retry+1)));
+      continue;
+    }
+    if(res.status===401) signIn('Your session expired. Sign in again.');
+    if(!res.ok) throw new Error((await res.json()).error || 'Preview unavailable');
+    if(route!=='preview') return res.json();
+    // data: images are permitted by the existing CSP; blob: images are not.
+    const blob=await res.blob();
+    return new Promise((resolve,reject)=>{
+      const reader=new FileReader();
+      reader.onload=()=>resolve(reader.result);
+      reader.onerror=()=>reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  }
+}
+function markdown(html) {
+  const article=el('article');
+  const allowed=new Set('p b i strong em del ul ol li pre code br hr h1 h2 h3 h4 h5 h6 blockquote table thead tbody tr th td a'.split(' '));
+  function copy(parent,source,depth) {
+    for(const node of source.childNodes) {
+      if(node.nodeType===Node.TEXT_NODE) parent.append(document.createTextNode(node.textContent));
+      else if(allowed.has(node.localName)) {
+        const child=el(node.localName);
+        const href=node.getAttribute('href');
+        if(node.localName==='a' && href && /^(https?:\/\/|mailto:|#)/i.test(href)) {
+          child.href=href; child.rel='noopener noreferrer';
+          if(!href.startsWith('#')) child.target='_blank';
+        }
+        if(depth<64) copy(child,node,depth+1); else child.textContent=node.textContent;
+        parent.append(child);
+      }
+    }
+  }
+  copy(article,new DOMParser().parseFromString(html,'text/html').body,0);
+  viewBody.append(article);
+}
+function showResult(route,result,file,id) {
+  const cut=result.truncated ? ' · Truncated' : '';
+  if(route==='preview') {
+    const img=el('img'); img.alt=file;
+    img.onload=()=>{ if(id===viewing) viewStatus.textContent=`${img.naturalWidth} × ${img.naturalHeight} pixels`; };
+    img.onerror=()=>{ if(id===viewing) viewStatus.textContent='Cannot display image.'; };
+    img.src=result; viewBody.append(img);
+  } else if(route==='checksum') {
+    viewStatus.textContent=`SHA-256 · ${size(result.size)}`;
+    const digest=el('pre',result.sha256,'digest'), button=el('button','Copy');
+    button.onclick=async()=>{
+      try { await navigator.clipboard.writeText(result.sha256); button.textContent='Copied'; }
+      catch {
+        const range=document.createRange(); range.selectNodeContents(digest);
+        const selection=getSelection(); selection.removeAllRanges(); selection.addRange(range);
+        button.textContent=document.execCommand('copy') ? 'Copied' : 'Select and copy manually';
+      }
+    };
+    viewBody.append(digest,button);
+  } else if(result.kind==='markdown') {
+    viewStatus.textContent='Markdown'; markdown(result.html);
+  } else if(result.kind==='table') {
+    viewStatus.textContent=`${result.rows.length} rows${cut}`;
+    const table=el('table');
+    for(const row of result.rows) {
+      const tr=el('tr');
+      for(const value of row) tr.append(el('td',value));
+      table.append(tr);
+    }
+    viewBody.append(table);
+  } else {
+    const code=el('pre','','source');
+    if(route==='diff') {
+      viewStatus.textContent=(result.same ? 'Identical text' : 'Changes')+cut;
+      for(const hunk of result.hunks) {
+        code.append(el('code',hunk.header,'Info'));
+        for(const [op,text] of hunk.lines) code.append(el('code',op+text,op==='+'?'Addition':op==='-'?'Deletion':''));
+      }
+    } else {
+      const label=result.pages ? `PDF · ${result.pages} page${result.pages===1?'':'s'}` : result.language;
+      viewStatus.textContent=`${label} · ${result.lines.length} line${result.lines.length===1?'':'s'}${cut}`;
+      for(const runs of result.lines) {
+        const line=el('code','','numbered');
+        for(const [tone,text] of runs) line.append(el('span',text,tone));
+        code.append(line);
+      }
+    }
+    viewBody.append(code);
+  }
+}
+async function showFile(route) {
+  const [file,other]=selected, id=openViewer(other ? `${file} → ${other}` : file);
+  try {
+    const result=await viewerGet(route,file,other);
+    if(id===viewing && viewer.open) showResult(route,result,file,id);
+  } catch(error) { if(id===viewing) viewStatus.textContent=error.message; }
+}
+$('#preview').onclick=()=>showFile(imageFile.test([...selected][0])?'preview':'view');
+$('#checksum').onclick=()=>showFile('checksum');
+$('#compare').onclick=()=>showFile('diff');
 $('#inspect').onclick=async()=>{
   const [file]=selected, id=openViewer(file);
   try {
-    const result=await api('inspect?path='+encodeURIComponent(file));
+    const result=await viewerGet('inspect',file);
     if(id!==viewing || !viewer.open) return;
     viewStatus.textContent=result.entries.length ? 'Archive contents · Read only' : 'Empty archive';
     for(const entry of result.entries) {

@@ -18,8 +18,13 @@ Paths are UTF-8, relative to the root and start with a volume, such as `HDD-Stor
 | `POST /api/mkdir` | `{"path"}` | |
 | `POST /api/copy`, `POST /api/move` | `{"path","to"}` | never overwrites; a move between volumes returns `recovery` |
 | `POST /api/delete` | `{"path","confirm":true}` | one file or empty folder, permanently |
-| `GET /api/inspect` | `path` of a ZIP or TAR | `{"entries":[{"path","dir","size"}]}` |
+| `GET /api/inspect` | `path` of a ZIP, TAR or compressed TAR | `{"entries":[{"path","dir","size"}]}` |
 | `POST /api/archive` | `{"format":"zip" or "tar","paths":[...]}` | the archive as an attachment |
-| `GET /api/preview` | `path` of a PNG or JPEG | a new PNG |
+| `GET /api/preview` | `path` of a PNG, JPEG, WebP, GIF, BMP or SVG | a new PNG, longest side up to 1,600 pixels |
+| `GET /api/view` | `path` | `{"kind":"text","language","lines":[[[tone,text]]],"truncated"}` with `pages` for PDF, `{"kind":"markdown","html"}` or `{"kind":"table","rows":[[cell]],"truncated"}` |
+| `GET /api/checksum` | `path` | `{"sha256":"hex","size"}` in bytes |
+| `GET /api/diff` | `path`, `other` | `{"hunks":[{"header","lines":[[op,text]]}],"same","truncated"}` |
+
+These viewer GETs share four workers with downloads. Retry a busy 503 later. For text, tables and comparisons, `truncated` marks a display limit, not a resumable scan.
 
 An entry has `name`, `path`, `dir`, `size`, `modified` (Unix seconds) and `writable`. The size of a folder includes everything below it, or is `null` when part of it could not be read. `truncated` means the scan is unfinished or skipped something: ask again to continue.

@@ -1,0 +1,59 @@
+// Invoked by tests/view.py --browser with a disposable server.
+'use strict';
+const { chromium } = require('playwright-core');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const [origin, token] = JSON.parse(fs.readFileSync(0,'utf8'));
+
+async function exercise(browser,width) {
+  const context=await browser.newContext({viewport:{width,height:840},permissions:['clipboard-read','clipboard-write']});
+  const page=await context.newPage(), errors=[], external=[];
+  page.setDefaultTimeout(8000);
+  page.on('pageerror',error=>errors.push(error.message));
+  page.on('request',r=>{ if(new URL(r.url()).origin!==origin) external.push(r.url()); });
+  const select=name=>page.locator(`tbody tr:has(bdi:text-is("${name}")) label`).click();
+  const close=()=>page.getByRole('button',{name:'Close',exact:true}).click();
+  async function check(name) {
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    assert(await page.locator('#viewer').evaluate(v=>v.scrollWidth<=v.clientWidth));
+    if(process.env.SCREENSHOTS) await page.screenshot({path:`${process.env.SCREENSHOTS}/${name}-${width}.png`});
+  }
+  try {
+    await page.goto(origin);
+    await page.fill('#token',token);
+    await page.click('#login button');
+    await select('guide.md');
+    let attempts=0;
+    await page.route('**/api/view?*',r=>++attempts===1?r.fulfill({status:503,body:'busy'}):r.continue());
+    await page.click('#preview');
+    await page.waitForSelector('#viewBody h1');
+    assert.equal(attempts,2);
+    assert.equal(await page.locator('#viewBody script,#viewBody img,#viewBody [onerror]').count(),0);
+    assert.equal(await page.locator('#viewBody a[href]').count(),1);
+    assert.equal(await page.evaluate(()=>window.pwned),undefined);
+    assert.deepEqual(external,[]);
+    await check('markdown'); await close(); await page.click('#clear');
+    await select('grid.csv'); await page.click('#preview');
+    await page.waitForSelector('#viewBody td:nth-child(4)');
+    await check('table'); await close(); await page.click('#clear');
+    await select('before.js'); await page.click('#preview');
+    await page.waitForSelector('#viewBody .Keyword');
+    assert(await page.locator('#viewBody').evaluate(v=>v.scrollWidth>v.clientWidth));
+    await check('source'); await close();
+    await page.click('#checksum'); await page.waitForSelector('.digest');
+    await page.click('#viewBody button'); await page.getByText('Copied',{exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),await page.textContent('.digest'));
+    await check('checksum'); await close();
+    await select('after.js'); await page.click('#compare');
+    await page.waitForSelector('#viewBody .Addition');
+    await check('diff'); await close();
+    assert.deepEqual(errors,[]);
+    console.log(`${width}: Markdown, retry, table, highlighting, clipboard and comparison passed`);
+  } finally { await context.close(); }
+}
+async function run() {
+  const browser=await chromium.launch({executablePath:process.env.CHROMIUM});
+  try { for(const width of [1366,390]) await exercise(browser,width); }
+  finally { await browser.close(); }
+}
+run().catch(error=>{console.error(error);process.exitCode=1;});

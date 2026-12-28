@@ -24,15 +24,76 @@ priv fn media_read(store: Store, path: str, used: u64, limit: u64) -> Option<std
     .Some(data)
 }
 
+priv fn media_fit(w: u64, h: u64) -> (u32,u32) {
+    let side = std.num.max(1600,std.num.max(w,h))
+    (std.num.max(1,(w*1600+side/2)/side).to_u32(),std.num.max(1,(h*1600+side/2)/side).to_u32())
+}
+
+// The rasterizer accepts a scanned prefix on XML errors. Validate the whole
+// document first, including the root and matching end tags.
+priv fn media_svg_valid(data: [u8]) -> bool {
+    let scanner = xml.Scanner.new()
+    scanner.push(data[csv.bom_len(data)..data.len])
+    scanner.finish()
+    let stack: Vec<str> = []
+    let root = false
+    loop {
+        let step = scanner.next() ?? return false
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                if token.kind is .Declaration { return false }
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    if stack.is_empty() {
+                        if root || !token.named(buf,"svg") { return false }
+                        root = true
+                    }
+                    if token.named(buf,"script") || token.attr(buf,"onload") is .Some(_) || stack.len() >= 128 { return false }
+                    if token.kind is .StartTag { stack.push(std.text.from_utf8_slice(token.qualified(buf)) ?? return false) }
+                } else if token.kind is .EndTag {
+                    let name = stack.pop() ?? return false
+                    if name != (std.text.from_utf8_slice(token.qualified(buf)) ?? return false) { return false }
+                } else if stack.is_empty() && (token.kind is .Text || token.kind is .Cdata) {
+                    let s = std.text.from_utf8_slice(token.content(buf)) ?? return false
+                    if s.trim() != "" { return false }
+                }
+            },
+            .NeedMore => return false,
+            .Eof => return root && stack.is_empty()
+        }
+    }
+}
+
+priv fn media_svg(data: [u8]) -> Option<image.Image> {
+    if !media_svg_valid(data) { return .None }
+    let vp = svg.probe_svg_viewport(data,0,0) ?? return .None
+    if vp.width == 0 || vp.height == 0 || vp.width > 40_000_000/vp.height { return .None }
+    let (w,h) = media_fit(vp.width,vp.height)
+    let surf = svg.render(data,w.to_u64(),h.to_u64()) ?? return .None
+    .Some(image.Image { w, h, pixels: move surf.pixels })
+}
+
+priv fn media_pixels(data: [u8], ext: str) -> Option<image.Image> {
+    if ext == "svg" { return media_svg(data) }
+    let caps = image.Caps { max_pixels: 40_000_000, max_chunks: 1024 }
+    let header = image.inspect(data,caps) ?? return .None
+    let side = std.num.max(header.w,header.h)
+    let src = if header.format is .Jpeg && (ext == "jpg" || ext == "jpeg") {
+        let scale: u32 = if side >= 12800 { 1 } else if side >= 6400 { 2 } else if side >= 3200 { 4 } else { 8 }
+        image.jpeg_decode(data,caps,scale) ?? return .None
+    } else {
+        if !((header.format is .Png && ext == "png") || (header.format is .Gif && ext == "gif") ||
+            (header.format is .Webp && ext == "webp") || (header.format is .Bmp && ext == "bmp")) { return .None }
+        image.decode(data,caps) ?? return .None
+    }
+    if side <= 1600 { return .Some(move src) }
+    let (w,h) = media_fit(header.w.to_u64(),header.h.to_u64())
+    .Some(image.resample(src,w,h,.Bilinear) ?? return .None)
+}
+
 priv fn media_preview(store: Store, path: str) -> Reply needs { Linux } {
-    let data = media_read(store,path,0,4_194_304) ?? return problem(400,"Unavailable image or larger than 4 MiB")
-    let caps = image.Caps { max_pixels: 4_194_304, max_chunks: 1024 }
-    let ext = std.text.ascii_lower_str(path)
-    let pixels = if ext.ends_with(".png") {
-        image.png_decode(data,caps,.Libpng) ?? return problem(400,"Invalid or oversized PNG")
-    } else if ext.ends_with(".jpg") || ext.ends_with(".jpeg") {
-        image.jpeg_decode(data,caps,8) ?? return problem(400,"Invalid or oversized JPEG")
-    } else { return problem(400,"Preview supports PNG and JPEG only") }
+    let data = media_read(store,path,0,33_554_432) ?? return problem(400,"Unavailable image or larger than 32 MiB")
+    let pixels = media_pixels(data,view_ext(path)) ?? return problem(400,"Unsupported, invalid or oversized image")
     let png = image.png_encode(pixels) ?? return problem(400,"Preview unavailable")
     Reply { mime: "image/png", binary: png }
 }
@@ -62,8 +123,8 @@ priv fn media_member(mut rows: Vec<MediaMember>, path: str, dir: bool, size: u64
 }
 
 priv fn media_zip(data: [u8], mut rows: Vec<MediaMember>) -> bool {
-    let opts = zip.Options { max_entries: 256, max_archive_bytes: 8_388_608,
-        max_entry_bytes: 4_194_304, max_inflated_bytes: 8_388_608, max_inflate_bytes: 4_194_304 }
+    let opts = zip.Options { max_entries: 256, max_archive_bytes: 33_554_432,
+        max_entry_bytes: 4_194_304, max_inflated_bytes: 67_108_864, max_inflate_bytes: 4_194_304 }
     let archive = zip.Archive.from_bytes_with(data,opts) ?? return false
     for item in archive.entries() {
         let mode = item.external_attrs >> 28
@@ -99,13 +160,27 @@ priv fn media_tar(data: [u8], mut rows: Vec<MediaMember>) -> bool {
     }
 }
 
+priv fn media_compressed(data: [u8], ext: str, mut rows: Vec<MediaMember>) -> bool {
+    let cap = std.num.min(data.len*100,67_108_864)
+    let bytes = if ext.ends_with(".tar.gz") || ext.ends_with(".tgz") {
+        std.compress.gzip.decompress(data,cap) ?? return false
+    } else if ext.ends_with(".tar.xz") || ext.ends_with(".txz") {
+        xz.decompress(data,cap) ?? return false
+    } else if ext.ends_with(".tar.zst") {
+        std.compress.zstd.decompress(data,cap) ?? return false
+    } else if ext.ends_with(".tar.lz4") {
+        lz4.decompress_frame(data,cap) ?? return false
+    } else { return false }
+    media_tar(bytes,mut rows)
+}
+
 priv fn media_inspect(store: Store, path: str) -> Reply needs { Linux } {
-    let data = media_read(store,path,0,8_388_608) ?? return problem(400,"Unavailable archive or larger than 8 MiB")
+    let data = media_read(store,path,0,33_554_432) ?? return problem(400,"Unavailable archive or larger than 32 MiB")
     let ext = std.text.ascii_lower_str(path)
     let rows: Vec<MediaMember> = []
     let good = if ext.ends_with(".zip") { media_zip(data,mut rows) }
-        else if ext.ends_with(".tar") { media_tar(data,mut rows) } else { false }
-    if !good { return problem(400,"Unsafe, invalid or oversized archive (256 entries, 4 MiB each, 8 MiB total, ZIP ratio ≤100:1)") }
+        else if ext.ends_with(".tar") { media_tar(data,mut rows) } else { media_compressed(data,ext,mut rows) }
+    if !good { return problem(400,"Unsafe, invalid or oversized archive (256 entries, 4 MiB each, 64 MiB total, ratio ≤100:1)") }
     json("{\"entries\":${std.json.encode(rows)}}")
 }
 
