@@ -6,10 +6,11 @@ Package {
         Dep { name: "watch", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/watch" }, caps: [.Clock, .Env, .Fs], allow_ffi: true },
         Dep { name: "kv", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/kv" }, caps: [.Fs] },
         Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/fuzzy" } },
+        Dep { name: "regex", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/regex" } },
+        Dep { name: "walk", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/walk" }, caps: [.Env, .Fs], allow_ffi: true },
         Dep { name: "zip", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/zip" } },
         Dep { name: "tar", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/tar" } },
         Dep { name: "image", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/image" } }
     ]
-    grants: [Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }]
     ffi: Ffi { symbols: ["hf_*"], linux: Link { c_sources: ["linux.c", "workers.c", "lan.c", "tailnet.c", "login.c"], libs: ["crypt", "sodium"] } }
 }

@@ -1,0 +1,192 @@
+namespace hemofiles
+
+@derive(std.Json)
+priv struct LineHit { line: u64, text: str, start: u64, end: u64 }
+
+@derive(std.Json)
+priv struct FileHit {
+    name: str
+    path: str
+    size: u64
+    modified: i64
+    writable: bool = false
+    dir: bool = false
+    matches: Vec<LineHit> = []
+    more: bool = false
+}
+
+@derive(std.Json)
+priv struct GrepResult {
+    entries: Vec<FileHit> = []
+    files: u64 = 0
+    skipped: u64 = 0
+    truncated: bool = false
+}
+
+priv struct GrepDir { path: str, depth: u64, dev: i64, ino: i64 }
+priv struct Grep {
+    client: i32
+    until: u64
+    dirs: Vec<GrepDir> = []
+    path_bytes: u64 = 0
+    visits: u64 = 0
+    bytes: u64 = 0
+    result: GrepResult = GrepResult {}
+}
+
+priv fn stopped(g: Grep) -> bool needs { Linux, std.sys.Clock } {
+    g.result.entries.len() >= 200 || g.visits >= 200_000 || g.bytes >= 536_870_912 ||
+        std.sys.Clock.now() >= g.until || Linux.disconnected(g.client) != 0
+}
+
+priv fn grep_pattern(r: Request) -> str {
+    let s = "(?i)"
+    if r.pattern { return "$s${r.query}" }
+    for c in r.query.chars() {
+        match c {
+            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\' => s.push("\\"),
+            _ => ()
+        }
+        s.push_scalar(c)
+    }
+    s
+}
+
+// Keep byte offsets inside the matcher. Return code points within the excerpt.
+priv fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn excerpt(line: u64, text: str, span: regex.Span) -> LineHit {
+    let start: u64 = 0
+    let end: u64 = 0
+    let offsets: Vec<u64> = []
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if b[i] >= 128 && b[i] < 192 { continue }
+        if i < span.lo { start += 1 }
+        if i < span.hi { end += 1 }
+        offsets.push(i)
+    }
+    let n = offsets.len()
+    offsets.push(text.len())
+    let left = (200-smaller(end-start,200))/2
+    let from = smaller(if start > left { start-left } else { 0 },if n > 200 { n-200 } else { 0 })
+    let to = smaller(from+200,n)
+    LineHit { line, text: text[offsets[from]..offsets[to]].clone(), start: start-from, end: smaller(end,to)-from }
+}
+
+priv fn grep_lines(text: str, matcher: regex.Matcher, mut hit: FileHit, mut g: Grep)
+    needs { Linux, std.sys.Clock } {
+    let at: u64 = 0
+    let line: u64 = 1
+    while at < text.len() {
+        if std.sys.Clock.now() >= g.until || Linux.disconnected(g.client) != 0 { g.result.truncated = true; return }
+        let next = text.find_from("\n",at) ?? text.len()
+        let end = if next > at && text[at..next].ends_with("\r") { next-1 } else { next }
+        if end-at > 65_536 { g.result.truncated = true }
+        else {
+            let part = text[at..end]
+            if regex.find(matcher,part) is .Some(span) {
+                if hit.matches.len() == 5 { hit.more = true; return }
+                hit.matches.push(excerpt(line,part,span))
+            }
+        }
+        at = next+1
+        line += 1
+    }
+}
+
+priv fn grep_file(store: Store, child: i32, info: [i64], mut g: Grep) -> Option<str>
+    needs { Linux, std.sys.Clock } {
+    if info[1] < 0 || info[1] > 8_388_608 { return .None }
+    let n = info[1].to_u64()
+    if n > 536_870_912-g.bytes { g.result.truncated = true; return .None }
+    let fd = Linux.reader(child)
+    if fd < 0 { return .None }
+    defer Linux.close(fd)
+    let data = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < n {
+        if stopped(g) { return .None }
+        let end = if at < 8192 { smaller(n,8192) } else { smaller(n,at+262_144) }
+        data.resize(end,0)
+        let got = Linux.read(fd,mut data.slice_mut(at,end),at)
+        if got <= 0 { return .None }
+        g.bytes += got.to_u64()
+        if at < 8192 { for c in data.view_range(at,at+got.to_u64()) { if c == 0 { return .None } } }
+        at += got.to_u64()
+    }
+    let after = [0i64; 8]
+    if !inspect(store,fd,mut after) || info[1] != after[1] || info[2] != after[2] { return .None }
+    .Some(data.into_str() ?? return .None)
+}
+
+priv fn grep_child(store: Store, fd: i32, folder: GrepDir, name: str, glob: str, matcher: regex.Matcher, mut g: Grep)
+    -> bool needs { Linux, std.sys.Clock } {
+    if !safe_name(name) { return false }
+    let path = "${folder.path}/$name"
+    if path.len() > 4095 || excluded(path) { return false }
+    let child = Linux.open(fd,name,0,0)
+    if child < 0 { return false }
+    defer Linux.close(child)
+    let m = [0i64; 8]
+    if !inspect(store,child,mut m) { return false }
+    if m[0] == 2 {
+        if folder.depth >= 48 || g.path_bytes+path.len() > 12_000_000 || g.dirs.len() >= 100_000 {
+            g.result.truncated = true
+            return false
+        }
+        g.path_bytes += path.len()
+        g.dirs.push(GrepDir { path, depth: folder.depth+1, dev: m[5], ino: m[6] })
+        return true
+    }
+    if glob != "" && !walk.glob_at_bytes(glob,name,.Sensitive) { return false }
+    let text = grep_file(store,child,m,mut g) ?? return false
+    let hit = FileHit { path, name: name.clone(), size: m[1].to_u64(), modified: m[2] }
+    g.result.files += 1
+    grep_lines(text,matcher,mut hit,mut g)
+    if !hit.matches.is_empty() { g.result.entries.push(hit) }
+    true
+}
+
+priv fn grep_dir(store: Store, folder: GrepDir, glob: str, matcher: regex.Matcher, mut g: Grep)
+    -> bool needs { Linux, std.sys.Clock } {
+    let fd = lookup(store,folder.path,1)
+    if fd < 0 { return false }
+    defer Linux.close(fd)
+    let m = [0i64; 8]
+    if !inspect(store,fd,mut m) || m[5] != folder.dev || m[6] != folder.ino { return false }
+    let stream = Linux.dir(fd)
+    if stream == 0 { return false }
+    defer Linux.end(stream)
+    let buf = std.bytes.Bytes.new()
+    buf.resize(256,0)
+    while !stopped(g) {
+        let n = Linux.next(stream,mut buf.slice_mut(0,256))
+        if n <= 0 { return n == 0 }
+        let name = buf.to_str_range(0,n.to_u64()) ?? ""
+        if name == "." || name == ".." { continue }
+        if !grep_child(store,fd,folder,name,glob,matcher,mut g) { g.result.skipped += 1 }
+        g.visits += 1
+    }
+    true
+}
+
+priv fn grep(store: Store, r: Request, client: i32) -> Reply needs { Linux, std.sys.Clock } {
+    let g = Grep { client, until: std.sys.Clock.now()+20_000_000_000 }
+    if r.query == "" || r.query.len() > 255 || r.glob.len() > 255 { return problem(400,"Enter a search term and limit each pattern to 255 bytes") }
+    let matcher = regex.Matcher.compile(grep_pattern(r),regex.CompileOptions {}) ?? return problem(400,"Invalid or unsupported regular expression")
+    let fd = lookup(store,r.path,1)
+    if fd < 0 { return problem(404,"Folder unavailable") }
+    defer Linux.close(fd)
+    let m = [0i64; 8]
+    if !inspect(store,fd,mut m) { return problem(404,"Folder unavailable") }
+    if !excluded(r.path) { g.dirs.push(GrepDir { path: r.path.clone(), depth: 0, dev: m[5], ino: m[6] }) }
+    let at: u64 = 0
+    while at < g.dirs.len() && !stopped(g) {
+        let folder = g.dirs[at].clone()
+        if !grep_dir(store,folder,r.glob,matcher,mut g) { g.result.skipped += 1 }
+        at += 1
+    }
+    if stopped(g) { g.result.truncated = true }
+    json(std.json.encode(g.result))
+}
