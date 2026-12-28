@@ -37,21 +37,27 @@ class Transfers(harness.Hemofiles):
         pid = self.proc.pid
         jobs = Path(f'/proc/{pid}/task/{pid}/children').read_text().split()
         for job in [pid, *jobs]:
-            try:
-                yield from Path(f'/proc/{job}/fd').iterdir()
-            except FileNotFoundError:
-                pass
-            except PermissionError:
-                # A worker can exit between reading children and listing fd.
-                # Some kernels return EACCES while its zombie awaits reaping.
-                if job == pid:
-                    raise
+            deadline = time.monotonic() + .25
+            while True:
                 try:
-                    state = Path(f'/proc/{job}/stat').read_text().rsplit(')', 1)[1].split()[0]
+                    yield from Path(f'/proc/{job}/fd').iterdir()
+                    break
                 except FileNotFoundError:
-                    continue
-                if state not in ('Z', 'X'):
-                    raise
+                    break
+                except PermissionError:
+                    # Linux may deny fd access during exit, before state Z.
+                    # Never treat a live, inaccessible worker as idle.
+                    if job == pid:
+                        raise
+                    try:
+                        state = Path(f'/proc/{job}/stat').read_text().rsplit(')', 1)[1].split()[0]
+                    except FileNotFoundError:
+                        break
+                    if state in ('Z', 'X'):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.005)
 
     def pending(self):
         for fd in self.descriptors():
