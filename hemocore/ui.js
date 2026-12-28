@@ -111,10 +111,10 @@ paint();
    On phones the bar keeps the first four and moves the rest there too. */
 function nav(mount, items) {
   mount.classList.add('hc-nav');
-  const links = new Map(), hidden = new Set(), menu = el('div', '', 'hc-menu'), more = el('button');
+  const links = new Map(), hidden = new Set(), alerts = new Map(), phone = matchMedia('(max-width:800px)'), menu = el('div', '', 'hc-menu'), more = el('button');
   let current = '';
   more.type = 'button';
-  more.append(icon('more'), el('span', 'More'));
+  more.append(icon('more'), el('span', 'More'), el('small'));
   more.setAttribute('aria-expanded', 'false');
   menu.hidden = true;
   menu.id = (mount.id || 'hc') + '-more';
@@ -132,6 +132,10 @@ function nav(mount, items) {
     links.get(item.id).push(a);
     return a;
   }
+  function mark(node, value, tone) {
+    put(node, value ?? '');
+    node.className = +value > 0 && tone ? 'hc-alert hc-' + tone : '';
+  }
   function layout() {
     const shown = items.filter(x => !hidden.has(x.id)), bar = shown.filter(x => !x.more);
     const fits = shown.length <= 5 && bar.length === shown.length;
@@ -144,6 +148,9 @@ function nav(mount, items) {
     more.classList.toggle('hc-phone', !shown.some(x => x.more));
     more.hidden = fits;
     if (fits) close();
+    // More carries the alerts of the views it hides at this width.
+    const inside = shown.filter(x => alerts.has(x.id) && (x.more || phone.matches && !fits && bar.indexOf(x) >= 4)).map(x => alerts.get(x.id));
+    mark(more.lastChild, inside.reduce((n, x) => n + x.value, 0) || '', inside.some(x => x.tone === 'bad') ? 'bad' : inside[0]?.tone);
   }
   function select(id) {
     current = id;
@@ -169,11 +176,17 @@ function nav(mount, items) {
   };
   document.addEventListener('click', e => { if (!menu.hidden && !more.contains(e.target)) close(); });
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && !menu.hidden) close(true); });
+  phone.addEventListener('change', layout);
   layout();
   return {
     select,
     get current() { return current; },
-    count(id, value) { for (const a of links.get(id) || []) put(a.lastChild, value ?? ''); },
+    // tone (warn, bad, info) turns a plain count into an alert.
+    count(id, value, tone) {
+      for (const a of links.get(id) || []) mark(a.lastChild, value, tone);
+      if (tone && +value > 0) alerts.set(id, { value: +value, tone }); else alerts.delete(id);
+      layout();
+    },
     show(id, on) {
       if (hidden.has(id) !== on) return;
       if (on) hidden.delete(id); else hidden.add(id);

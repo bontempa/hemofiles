@@ -61,7 +61,10 @@ button.hc-tool:hover:enabled{color:var(--text)}
 .hc-nav>:is(a,button) .hc-icon{display:none}
 .hc-nav :is(a:hover,[aria-current],button:hover){color:var(--text)}
 .hc-nav>[aria-current]:after{content:"";position:absolute;inset:auto 0 -1px;height:2px;border-radius:2px;background:var(--blue)}
-.hc-nav [aria-current] small{color:var(--blue)}
+.hc-nav small:empty{display:none}
+.hc-nav [aria-current] small:not(.hc-alert){color:var(--blue)}
+/* A count that asks for attention stays visible at every width. */
+.hc-nav .hc-alert{min-width:18px;padding:0 5px;border-radius:9px;font-size:11px;line-height:18px;font-weight:700;text-align:center;color:var(--on-blue);background:var(--tone)}
 .hc-menu{position:absolute;z-index:6;top:calc(100% + 6px);right:0;display:grid;grid-template-columns:repeat(2,minmax(150px,1fr));gap:4px;padding:8px;background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow)}
 .hc-menu a{padding:11px 12px;border-radius:9px}
 .hc-menu a:is(:hover,[aria-current]){background:var(--raised);color:var(--text)}
@@ -107,7 +110,7 @@ button.hc-tool:hover:enabled{color:var(--text)}
 .hc-toast.hc-bad{color:var(--red);border-color:color-mix(in srgb,var(--red) 45%,var(--line))}
 
 @media(max-width:1200px){:root{--pad:16px;--gap:14px}.hc-nav{gap:13px}}
-@media(max-width:999px){.hc-nav small{display:none}.hc-nav{margin-left:6px}.hc-brand{font-size:18px}}
+@media(max-width:999px){.hc-nav small:not(.hc-alert){display:none}.hc-nav{margin-left:6px}.hc-brand{font-size:18px}}
 @media(max-width:800px),(any-pointer:coarse){:root{--control:42px}.hc-seg button{min-height:36px}.hc-find input:not([type=checkbox]){height:42px}}
 @media(max-width:800px){
 :root{--top:54px;--edge:10px;--pad:14px;--gap:10px;--radius:14px}
@@ -124,6 +127,7 @@ button.hc-tool:hover:enabled{color:var(--text)}
 .hc-nav{position:fixed;z-index:5;inset:auto 0 0;height:calc(var(--nav) + var(--bottom));margin:0;gap:0;padding:0 env(safe-area-inset-right) var(--bottom) env(safe-area-inset-left);background:var(--sink);border-top:1px solid var(--line)}
 .hc-nav>:is(a,button){flex:1 1 0;flex-direction:column;justify-content:center;gap:5px;min-height:0;font-size:clamp(10px,2.8vw,12px)}
 .hc-nav>:is(a,button) .hc-icon{display:block;width:20px;height:20px}
+.hc-nav>:is(a,button)>.hc-alert{position:absolute;top:4px;left:calc(50% + 4px);min-width:16px;padding:0 4px;font-size:10px;line-height:16px}
 .hc-nav>[aria-current]{color:var(--blue)}
 .hc-nav>[aria-current]:after{inset:-1px 18% auto}
 .hc-nav>.hc-wide{display:none}
