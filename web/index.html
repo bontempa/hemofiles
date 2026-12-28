@@ -17,6 +17,8 @@
   <div id="controls" hidden>
     <form id="search" role="search"><i data-icon="search"></i><input id="query" name="q" aria-label="Search this folder and subfolders" autocomplete="off" spellcheck="false" placeholder="Search names…"><kbd>/</kbd>
       <label title="Match letters in order, even with gaps"><input id="fuzzy" name="fuzzy" value="1" type="checkbox" autocomplete="off" aria-describedby="fuzzyHelp">Fuzzy</label>
+      <label><input id="inside" name="mode" value="text" type="checkbox" autocomplete="off">In files</label>
+      <label hidden title="Regular expression"><input id="regex" name="regex" value="1" type="checkbox" autocomplete="off" aria-label="Regex">.*</label>
       <span id="fuzzyHelp" hidden>Match letters in order, even with gaps. Results start with the best matches.</span><button aria-label="Search" data-icon="go"></button></form>
     <span id="connection" role="status"></span>
     <button id="refresh" aria-label="Refresh" title="Refresh" data-icon="refresh"></button>

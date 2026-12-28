@@ -31,7 +31,7 @@ header {position:sticky; top:0; z-index:2; background:#101217fa; border-bottom:1
 .bar,#controls,#search,.tools,#actions,#context,.buttons,#crumbs,footer {display:flex; align-items:center; gap:10px; min-width:0}
 .bar {height:66px; gap:clamp(28px,5vw,90px)}
 #controls {flex:1}
-#search {flex:1; max-width:460px; padding-left:13px; color:var(--muted); gap:8px}
+#search {flex:1; max-width:560px; padding-left:13px; color:var(--muted); gap:8px}
 #search label {display:flex; align-items:center; flex:none; min-height:40px; gap:6px; padding-inline:4px; font-size:13px; cursor:pointer}
 #search label:hover,#search label:has(:checked) {color:var(--blue)}
 #search button {min-height:40px; border:0; border-left:1px solid var(--line); border-radius:0 10px 10px 0}
@@ -90,6 +90,12 @@ tbody tr:hover {background:#1c2028}
 tr.selected {background:#1e2a40}
 td:nth-child(5) {text-align:right; color:#d0d8e7}
 .name {display:flex; align-items:center; gap:11px; min-height:46px; color:#edf2fb; font-size:14px; scroll-margin-block:80px}
+.snippet {display:flex; gap:8px; padding:3px 0; font:12px/1.5 monospace}
+.snippet span {color:var(--blue); flex:none}
+.snippet code {white-space:pre-wrap; overflow-wrap:anywhere; color:#edf2fb; min-width:0}
+.snippet mark {background:var(--mint); color:#101b35; border-radius:2px}
+.snippet mark:empty {border-left:2px solid var(--mint)}
+.snippet:last-child {padding-bottom:10px}
 .name:hover {color:var(--blue)}
 .name>svg {width:31px; height:31px; padding:6px; border-radius:9px; color:var(--tone,#bcc7da); background:color-mix(in srgb,currentColor 10%,transparent)}
 .folder {--tone:var(--blue)} .folder>svg {fill:#98b6ff33} .image {--tone:var(--mint)} .video {--tone:#beabff} .archive {--tone:#ffc074} .audio {--tone:#f799b4} .document {--tone:#82c9f9}
@@ -127,6 +133,11 @@ dialog::backdrop {background:#03060bbb}
   .scene {display:none}
   #volumes {grid-template-columns:repeat(3,minmax(0,1fr))}
   #volumes a {font-size:13px; padding:10px 8px}
+}
+@media(max-width:840px) {
+  #search {gap:4px; padding-left:8px}
+  #search label {gap:3px; padding-inline:2px; font-size:12px}
+  #search kbd,#search i {display:none}
 }
 @media(max-width:680px) {
   :root {scroll-padding-top:122px; --edge:12px}

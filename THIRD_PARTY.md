@@ -1,7 +1,6 @@
 # Upstream Blood dependencies
 
-The native build links `fuzzy`, `image`, `kv`, `tar`, `zip`, `watch` and its
-dependency `walk` from
+The native build links `fuzzy`, `image`, `kv`, `regex`, `tar`, `walk`, `watch` and `zip` from
 anomalyco/blood, revision `427981f4d5a53da52eaa1f70b75170bd23c2de46`. Include this
 notice with redistributions.
 

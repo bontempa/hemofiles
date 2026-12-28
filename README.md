@@ -6,7 +6,8 @@ hemofiles is a web file manager for the disks of one Linux machine. Browse, sear
 
 (Example files.)
 
-- Folder sizes that fill in while you browse, and file name search, literal or fuzzy.
+- Folder sizes that fill in while you browse.
+- Search by file name, literal or fuzzy, or search the text inside files, with optional regular expressions.
 - Uploads and downloads run alongside browsing.
 - Looks inside ZIP and TAR files, packs a selection, and previews PNG and JPEG.
 - Never overwrites a file and never follows a link out of a disk.

@@ -32,10 +32,10 @@ const dialog = $('dialog'), field = $('#field input'), selected = new Set();
 const dates = new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'});
 const numbers = new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
 const collator = new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
-let fuzzy=false, ranked=false;
+let fuzzy=false, ranked=false, inside=false, regex=false, controller;
 let path='', query='', entries=[], sort='name', direction=1, request=0, busy=false, truncated=false, pending=false, omitted=0;
 const parent = p => p.slice(0,p.lastIndexOf('/'));
-const url = (p,q='',match=false) => '#'+new URLSearchParams({path:p,...(q ? {q} : {}),...(q && match ? {fuzzy:1} : {})});
+const url = (p,q='',match=false,text=false,pattern=false) => '#'+new URLSearchParams({path:p,...(q ? {q} : {}),...(q && text ? {mode:'text',...(pattern ? {regex:1} : {})} : q && match ? {fuzzy:1} : {})});
 function size(n) {
   if (!Number.isFinite(n) || n<0) return '—';
   let unit=0;
@@ -65,22 +65,22 @@ function notice(text='',warn=false) {
   $('#notice').classList.toggle('warn',warn);
 }
 function signIn(message='') {
-  request++;
+  request++; controller?.abort();
   viewer.close();
   dialog.close();
   $('#workspace').hidden=$('#controls').hidden=$('#opening').hidden=true;
   $('#login').hidden=false;
   $('#authError').textContent=message;
   entries=[]; selected.clear(); path=query=$('#query').value='';
-  fuzzy=ranked=$('#fuzzy').checked=false;
+  fuzzy=ranked=inside=regex=false; searchMode(false,false,false);
   for (const node of document.querySelectorAll('tbody,#volumes,#crumbs,#detail,#matches,#summary,#stats,#notice,#state')) node.replaceChildren();
   $('#username').value=$('#password').value=$('#token').value='';
   field.value='';
 }
-async function api(route,data) {
+async function api(route,data,signal) {
   const raw=data instanceof File;
   const response=await fetch('/api/'+route,{
-    cache:'no-store', redirect:'error',
+    cache:'no-store', redirect:'error', signal,
     ...(data ? {method:'POST', headers:{'X-Hemofiles':'1','Content-Type':raw?'application/octet-stream':'application/json'},
       body:raw ? data : JSON.stringify(data)} : {})
   });
@@ -146,7 +146,21 @@ function breadcrumbs() {
 function state(text) {
   $('#state').hidden=!text; $('#state').textContent=text;
 }
-const fetchEntries=()=>api(query ? `search?path=${encodeURIComponent(path)}&q=${encodeURIComponent(query)}${fuzzy ? '&fuzzy=1' : ''}` : `list?path=${encodeURIComponent(path)}`);
+function searchMode(match,text,pattern) {
+  $('#fuzzy').checked=match;
+  $('#inside').checked=text;
+  $('#regex').checked=pattern;
+  $('#regex').parentNode.hidden=!text;
+  $('#query').placeholder=text ? 'Search text…' : 'Search names…';
+}
+function listing() {
+  const params=new URLSearchParams({path});
+  if(query) params.set('q',query);
+  if(regex) params.set('regex','1');
+  if(fuzzy) params.set('fuzzy','1');
+  return `${inside ? 'grep' : query ? 'search' : 'list'}?${params}`;
+}
+const fetchEntries=()=>api(listing(),null,controller.signal);
 function accept(data) {
   entries=data.entries; truncated=data.truncated; pending=!!data.pending; omitted=data.omitted||0;
 }
@@ -179,12 +193,14 @@ async function follow(id) {
 }
 async function load(message='',warning=false) {
   if(busy) return;
+  controller?.abort(); controller=new AbortController();
   const id=++request;
   const params=new URLSearchParams(location.hash.slice(1));
   const next=params.get('path')||'', q=params.get('q')||'';
-  const match=!!q && params.get('fuzzy')==='1';
-  const changed=next!==path || q!==query || match!==fuzzy;
-  $('#fuzzy').checked=match;
+  const text=!!q && params.get('mode')==='text', pattern=text && params.get('regex')==='1';
+  const match=!!q && !text && params.get('fuzzy')==='1';
+  const changed=next!==path || q!==query || match!==fuzzy || text!==inside || pattern!==regex;
+  searchMode(match,text,pattern);
   if(changed) { selected.clear(); $('#query').value=q; window.scrollTo(0,0); }
   viewer.close();
   if(dialog.open) dialog.close();
@@ -192,18 +208,18 @@ async function load(message='',warning=false) {
   for(const button of document.querySelectorAll('[data-sort]')) button.disabled=true;
   $('#mkdir').disabled=$('#upload').disabled=$('#all').disabled=true;
   $('#stats').hidden=$('#actions').hidden=$('#context').hidden=true;
-  entries=[]; $('tbody').replaceChildren(); state(q?'Searching…':'Loading files…'); notice(message,warning);
+  entries=[]; $('tbody').replaceChildren(); state(text?'Searching inside files…':q?'Searching…':'Loading files…'); notice(message,warning);
   try {
-    const result=await api('volumes');
+    const result=await api('volumes',null,controller.signal);
     if(id!==request) return;
     $('#opening').hidden=$('#login').hidden=true;
     $('#controls').hidden=$('#workspace').hidden=false;
     $('#logout').hidden=!!result.open;
-    path=next || result.volumes[0]?.name || ''; query=q; fuzzy=ranked=match;
+    path=next || result.volumes[0]?.name || ''; query=q; fuzzy=ranked=match; inside=text; regex=pattern;
     volumes(result.volumes); breadcrumbs();
     if(!path) throw new Error('No volumes available.');
-    if(!next) history.replaceState(null,'',url(path,query,fuzzy));
-    $('#context').hidden=!query; $('#matches').textContent=`${fuzzy ? 'Fuzzy results' : 'Results'} for “${query}”`;
+    if(!next) history.replaceState(null,'',url(path,query,fuzzy,inside,regex));
+    $('#context').hidden=!query; $('#matches').textContent=`${inside ? 'Text results' : fuzzy ? 'Fuzzy results' : 'Results'} for “${query}”`;
     const data=await fetchEntries();
     if(id!==request) return;
     accept(data);
@@ -305,6 +321,16 @@ for(const format of ['zip','tar']) $('#'+format).onclick=async()=>{
     viewer.close();
   } catch(error) { if(id===viewing) viewStatus.textContent=error.message; }
 };
+function excerpts(cell,entry) {
+  for(const {line,text,start,end} of entry.matches) {
+    const chars=Array.from(text), snippet=el('div','','snippet');
+    const code=el('code',chars.slice(0,start).join(''));
+    code.append(el('mark',chars.slice(start,end).join('')),chars.slice(end).join(''));
+    snippet.append(el('span',String(line)),code);
+    cell.append(snippet);
+  }
+  if(entry.more) cell.append(el('small','More matching lines…'));
+}
 function row(entry) {
   const tr=el('tr'), check=el('input'), label=el('label');
   check.type='checkbox'; check.checked=selected.has(entry.path);
@@ -338,6 +364,7 @@ function row(entry) {
   }
   tr.cells[4].title=amount(entry)[1];
   tr.dataset.path=entry.path;
+  if(entry.matches) excerpts(tr.cells[1],entry);
   return tr;
 }
 function render() {
@@ -356,11 +383,11 @@ function render() {
 }
 function footer() {
   const hidden=omitted ? `${omitted} protected or linked item${omitted===1?'':'s'} not shown` : '';
-  state(entries.length ? '' : pending ? (query ? 'Searching…' : 'Loading files…') : query ? 'No matching names. Try another search.' : hidden ? `Nothing to show here. ${hidden}.` : 'This folder is empty.');
+  state(entries.length ? '' : pending ? (query ? 'Searching…' : 'Loading files…') : inside ? 'No matching text.' : query ? 'No matching names. Try another search.' : hidden ? `Nothing to show here. ${hidden}.` : 'This folder is empty.');
   const folders=entries.filter(e=>e.dir).length, files=entries.length-folders;
   $('#stats').hidden=false;
   $('#stats').replaceChildren(el('span',`${folders} folder${folders===1?'':'s'} · ${files} file${files===1?'':'s'}`),
-    el('span',pending ? (query ? 'Searching…' : 'Counting folder sizes…') : query && truncated ? 'Some folders were skipped or changed' : hidden || (truncated ? 'Some items could not be read' : 'Hidden files included')));
+    el('span',pending ? (query ? 'Searching…' : 'Counting folder sizes…') : inside && truncated ? 'Search limit reached. Try a smaller folder.' : query && truncated ? 'Some folders were skipped or changed' : hidden || (truncated ? 'Some items could not be read' : 'Hidden files included')));
 }
 for(const b of document.querySelectorAll('[data-sort]')) b.onclick=()=>{
   direction=!ranked && sort===b.dataset.sort ? -direction : 1; ranked=false; sort=b.dataset.sort; render();
@@ -371,10 +398,12 @@ $('#all').onchange=()=>{
 $('#clear').onclick=()=>{ selected.clear(); render(); $('#all').focus(); };
 $('#refresh').onclick=()=>load();
 $('#search').onsubmit=event=>{
-  event.preventDefault(); const next=url(path,$('#query').value,$('#fuzzy').checked);
+  event.preventDefault(); const next=url(path,$('#query').value,$('#fuzzy').checked,$('#inside').checked,$('#regex').checked);
   if(location.hash===next) load(); else location.hash=next;
 };
-$('#fuzzy').onchange=()=>{
+for(const toggle of [$('#fuzzy'),$('#inside'),$('#regex')]) toggle.onchange=()=>{
+  const text=toggle!==$('#fuzzy') && $('#inside').checked;
+  searchMode(!text && $('#fuzzy').checked,text,text && $('#regex').checked);
   if(query && $('#query').value===query) $('#search').requestSubmit();
 };
 $('#clearSearch').onclick=()=>{ location.hash=url(path); };

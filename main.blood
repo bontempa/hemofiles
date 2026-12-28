@@ -77,7 +77,7 @@ priv fn serve(fd: std.os.Fd, listeners: Sockets, peer: u32, probe: bool, hosts: 
         return
     }
     let write = req.method == "POST" && (req.route == "/api/upload" || req.route == "/api/copy" || req.route == "/api/move")
-    let stream = req.method == "GET" && req.route == "/api/download"
+    let stream = req.method == "GET" && (req.route == "/api/download" || req.route == "/api/grep")
     let mutation = req.method == "POST" && (req.route == "/api/mkdir" || req.route == "/api/delete")
     let job = if write || stream || mutation { Linux.job(listeners.app,listeners.health,listeners.tailnet,if stream { 2 } else if write { 1 } else { 0 }) } else { 0 }
     if job < 0 { send(fd,problem(503,"Transfer busy; retry later"))?; return }

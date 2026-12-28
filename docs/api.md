@@ -13,6 +13,7 @@ Paths are UTF-8, relative to the root and start with a volume, such as `HDD-Stor
 | `GET /api/volumes` | | `{"open", "volumes":[{"name","total","free"}]}` in bytes |
 | `GET /api/list` | `path` | `{"writable","entries","truncated","pending","omitted"}` |
 | `GET /api/search` | `path`, `q`, optional `fuzzy=1` | same as `list` |
+| `GET /api/grep` | `path`, `q`, optional `regex=1`, `glob=*.srt` | `{"entries","truncated","files","skipped"}` |
 | `GET /api/download` | `path`, optional one-part `Range` | the file as an attachment |
 | `POST /api/upload` | `path` of the new file, raw bytes as body | never overwrites |
 | `POST /api/mkdir` | `{"path"}` | |
@@ -23,3 +24,7 @@ Paths are UTF-8, relative to the root and start with a volume, such as `HDD-Stor
 | `GET /api/preview` | `path` of a PNG or JPEG | a new PNG |
 
 An entry has `name`, `path`, `dir`, `size`, `partial`, `modified` (Unix seconds) and `writable`. The size of a folder includes everything below it. With `partial` it is only a lower bound. `pending` means the scan is unfinished: ask again to continue. `omitted` counts items directly in this folder that are never listed, such as links and other mounts. `truncated` means the answer is incomplete for any reason.
+
+`grep` searches lines for a case-insensitive literal substring or, with `regex=1`, a regular expression. `glob` filters filenames case-sensitively. Both `q` and `glob` have a 255-byte limit. Invalid or unsupported expressions return 400. Each file entry has `dir:false`, `writable:false`, up to five `matches` and `more` if additional lines matched. A match has a one-based `line`, up to 200 Unicode code points of `text`, and zero-based `start` and exclusive `end` in code points within that excerpt. They mark the first hit, clipped to the excerpt.
+
+`files` counts text files scanned. `skipped` counts rejected entries, including filtered files and excluded folders. `truncated` signals a [search limit](details.md#search-and-the-index). Each request starts a new scan.
