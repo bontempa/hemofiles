@@ -41,6 +41,17 @@ class Transfers(harness.Hemofiles):
                 yield from Path(f'/proc/{job}/fd').iterdir()
             except FileNotFoundError:
                 pass
+            except PermissionError:
+                # A worker can exit between reading children and listing fd.
+                # Some kernels return EACCES while its zombie awaits reaping.
+                if job == pid:
+                    raise
+                try:
+                    state = Path(f'/proc/{job}/stat').read_text().rsplit(')', 1)[1].split()[0]
+                except FileNotFoundError:
+                    continue
+                if state not in ('Z', 'X'):
+                    raise
 
     def pending(self):
         for fd in self.descriptors():
