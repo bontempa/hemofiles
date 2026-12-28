@@ -1,0 +1,195 @@
+namespace hemofiles
+
+priv fn checksum(store: Store, path: str, client: std.os.Fd) -> Reply needs { Linux, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let info = [0i64; 8]
+    let fd = open_file(store,path,mut info)
+    if fd < 0 { return problem(400,"File unavailable") }
+    defer Linux.close(fd)
+    let size = info[1].to_u64()
+    let hash = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.new()
+    buf.resize(262144,0)
+    let at: u64 = 0
+    while at < size {
+        if Linux.disconnected(client.borrow().raw_fd()) != 0 { return problem(400,"Cancelled") }
+        let got = Linux.read(fd,mut buf.slice_mut(0,std.num.min(size-at,buf.len())),at)
+        if got <= 0 { return problem(409,"File changed or unreadable") }
+        hash.update(buf.view_range(0,got.to_u64()))
+        at += got.to_u64()
+        if std.sys.Clock.now()-start > 1_800_000_000_000 { return problem(400,"Checksum timed out") }
+    }
+    let after = [0i64; 8]
+    if !inspect(store,fd,mut after) || info[1] != after[1] || info[2] != after[2] { return problem(409,"File changed") }
+    json("{\"sha256\":\"${std.enc.hex_str(hash.finish())}\",\"size\":$size}")
+}
+
+priv fn view_ext(path: str) -> str {
+    let suffix = path.rsplit_once(".") ?? return ""
+    std.text.ascii_lower_str(suffix.after)
+}
+
+priv fn view_text(data: [u8], ext: str) -> Option<str> {
+    for c in data {
+        if (c < 32 && c != '\n' && c != '\r' && c != '\t') || c == 127 { return .None }
+    }
+    let start = csv.bom_len(data)
+    let text = std.text.from_utf8_slice(data[start..data.len]) ?? {
+        if start != 0 || (ext != "txt" && ext != "srt" && ext != "nfo") { return .None }
+        let out = std.bytes.Bytes.new()
+        let high: [u32; 32] = [8364, 65533, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 65533, 381, 65533, 65533, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 65533, 382, 376]
+        for c in data {
+            let scalar = if c >= 128 && c < 160 { high[c.to_u64()-128] } else { c.to_u32() }
+            if scalar == 65533 { return .None }
+            let _ = out.push_scalar(scalar)
+        }
+        return .Some(out.to_str() ?? return .None)
+    }
+    .Some(text)
+}
+
+priv fn view_lines(text: str, lang: str, pages: u64) -> Reply {
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    let lines: Vec<Vec<Vec<str>>> = []
+    let at: u64 = 0
+    let budget: u64 = 50000
+    while at < text.len() && lines.len() < 5000 {
+        let end = std.bytes.find(text,at,text.len(),"\n")
+        let stop = if end > at && text.byte(end-1) == 13 { end-1 } else { end }
+        let line = text[at..stop].clone()
+        let runs: Vec<Vec<str>> = []
+        if lang == "plain" || lang == "pdf" || line.len() > 32768 || budget == 0 {
+            runs.push(["Plain",line.clone()])
+        } else {
+            syntax.lex_line(mut lexer,line,mut spans)
+            if spans.len() > budget { runs.push(["Plain",line.clone()]) }
+            else {
+                budget -= spans.len()
+                for span in spans {
+                    let tone = "${span.tone}"
+                    let label = if tone.starts_with("Tone.") { tone[5..tone.len()].clone() } else { tone.clone() }
+                    runs.push([label,line[span.start..span.end].clone()])
+                }
+            }
+        }
+        lines.push(move runs)
+        at = end+1
+    }
+    let count = if pages > 0 { ",\"pages\":$pages" } else { "" }
+    json("{\"kind\":\"text\",\"language\":${std.json.encode(lang)}$count,\"lines\":${std.json.encode(lines)},\"truncated\":${at < text.len()}}")
+}
+
+priv fn view_table(text: str, tab: bool) -> Reply {
+    let opts = csv.Options { delimiter: if tab { '\t' } else { ',' }, strict_quotes: true }
+    let cur = csv.Cursor.new(0,1)
+    let rec = csv.OwnedRecord.new()
+    let rows: Vec<Vec<str>> = []
+    let cut = false
+    loop {
+        let next = cur.next_record(text,opts,mut rec) ?? return problem(400,"Invalid or oversized table record")
+        if next is .None { break }
+        if rows.len() == 1000 { cut = true; break }
+        let row: Vec<str> = []
+        if rec.len() > 64 { cut = true }
+        for i in 0..std.num.min(rec.len(),64) {
+            let cell = std.text.from_utf8_slice(rec.field(i)) ?? return problem(400,"Invalid cell")
+            let end = std.num.min(cell.len(),4096)
+            while !cell.is_char_boundary(end) { end -= 1 }
+            if end < cell.len() { cut = true }
+            row.push(cell[0..end].clone())
+        }
+        rows.push(move row)
+    }
+    json("{\"kind\":\"table\",\"rows\":${std.json.encode(rows)},\"truncated\":$cut}")
+}
+
+// md escapes source HTML. Keep only structural tags and explicit link schemes
+// from its generated markup, dropping images, controls and other attributes.
+priv fn view_markdown(text: str) -> Reply {
+    let html = md.to_html_with(text,md.Options.gfm())
+    if html.len() > 8_388_608 { return problem(400,"Rendered Markdown exceeds 8 MiB") }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < html.len() {
+        let pos = std.bytes.find(html,at,html.len(),"<")
+        out.push_str_range(html,at,pos-at)
+        if pos == html.len() { break }
+        let end = std.bytes.find(html,pos,html.len(),">")
+        if end == html.len() { return problem(400,"Invalid Markdown") }
+        let close = html.byte(pos+1) == '/'
+        let from = if close { pos+2 } else { pos+1 }
+        let name = html[from..std.bytes.find(html,from,end," ")].clone()
+        let prefix = if close { "/" } else { "" }
+        match name {
+            "p" | "b" | "i" | "strong" | "em" | "del" | "ul" | "ol" | "li" | "pre" | "code" | "br" | "hr" |
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "table" | "thead" | "tbody" | "tr" | "th" | "td" => out.push_str("<$prefix$name>"),
+            "a" => {
+                let tag = html[pos..end].clone()
+                if close { out.push_str("</a>") }
+                else if tag.starts_with("<a href=\"") {
+                    let url = tag[9..std.bytes.find(tag,9,tag.len(),"\"")].clone()
+                    let lower = std.text.ascii_lower_str(url)
+                    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") || lower.starts_with("#") {
+                        out.push_str("<a href=\"$url\">")
+                    } else { out.push_str("<a>") }
+                } else { out.push_str("<a>") }
+            },
+            _ => ()
+        }
+        at = end+1
+    }
+    let safe = out.to_str() ?? return problem(400,"Invalid Markdown")
+    json("{\"kind\":\"markdown\",\"html\":${std.json.encode(safe)}}")
+}
+
+priv fn view_pdf(data: [u8]) -> Reply {
+    let doc = pdf.parse_doc(data) ?? return problem(400,"Invalid or unsupported PDF")
+    let pages = pdf.collect_pages(data,mut doc) ?? return problem(400,"Unsupported PDF pages")
+    let out = std.bytes.Bytes.new()
+    pdf.extract_all_text_with_limits(data,mut doc,pages.view_of(),mut out,33_554_432,2_097_152) ?? return problem(400,"Unsupported or oversized PDF text")
+    let text = out.to_str() ?? return problem(400,"Unsupported PDF text encoding")
+    let plain = text.replace("\x0c","")
+    if plain.trim() == "" { return problem(400,"PDF has no extractable text") }
+    view_lines(plain,"pdf",pages.len())
+}
+
+priv fn view_file(store: Store, path: str) -> Reply needs { Linux } {
+    let ext = view_ext(path)
+    if ext == "pdf" {
+        let bytes = media_read(store,path,0,16_777_216) ?? return problem(400,"Unavailable PDF or larger than 16 MiB")
+        return view_pdf(bytes)
+    }
+    let data = media_read(store,path,0,2_097_152) ?? return problem(400,"Unavailable file or larger than 2 MiB")
+    let text = view_text(data,ext) ?? return problem(400,"Binary file or unsupported text encoding")
+    if ext == "md" || ext == "markdown" { return view_markdown(text) }
+    if ext == "csv" || ext == "tsv" { return view_table(text,ext == "tsv") }
+    let lang = if syntax.lang_from_name(ext) is .Plain { "plain" } else { ext.clone() }
+    view_lines(text,lang,0)
+}
+
+@derive(std.Json)
+priv struct ViewHunk { header: str, lines: Vec<Vec<str>> = [] }
+
+priv fn compare_files(store: Store, path: str, other: str) -> Reply needs { Linux } {
+    let a = media_read(store,path,0,1_048_576) ?? return problem(400,"First file unavailable or larger than 1 MiB")
+    let b = media_read(store,other,0,1_048_576) ?? return problem(400,"Second file unavailable or larger than 1 MiB")
+    let left = view_text(a,view_ext(path)) ?? return problem(400,"First file is not text")
+    let right = view_text(b,view_ext(other)) ?? return problem(400,"Second file is not text")
+    let patch = diff.format_unified(left,right,"a","b",3).to_str() ?? return problem(400,"Invalid diff")
+    let hunks: Vec<ViewHunk> = []
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < patch.len() && count < 5000 {
+        let end = std.bytes.find(patch,at,patch.len(),"\n")
+        let line = patch[at..end].clone()
+        if line.starts_with("@@") { hunks.push(ViewHunk { header: line.clone() }) }
+        else if !hunks.is_empty() && !line.is_empty() {
+            let i = hunks.len()-1
+            hunks[i].lines.push([line[0..1].clone(),line[1..line.len()].clone()])
+            count += 1
+        }
+        at = end+1
+    }
+    json("{\"hunks\":${std.json.encode(hunks)},\"same\":${patch.is_empty()},\"truncated\":${at < patch.len()}}")
+}

@@ -4,8 +4,26 @@
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <errno.h>
+
+// Codec limits are per buffer. Bound aggregate growth in each read worker
+// as well, without charging the inherited session's address space twice.
+static int limit_reader(void) {
+    struct rlimit limit;
+    long pages, size=sysconf(_SC_PAGESIZE);
+    FILE *stat=fopen("/proc/self/statm","r");
+    if (!stat) return -1;
+    int ok=fscanf(stat,"%ld",&pages);
+    fclose(stat);
+    if (ok!=1 || pages<0 || size<=0 || getrlimit(RLIMIT_AS,&limit)) return -1;
+    rlim_t cap=(rlim_t)pages*size+224*1024*1024;
+    if (limit.rlim_cur<=cap) return 0;
+    limit.rlim_cur=cap;
+    return setrlimit(RLIMIT_AS,&limit);
+}
 
 static pid_t jobs[5]; // first slot is the sole writer
 static void reap(void) {
@@ -36,6 +54,7 @@ int hf_job(int listener,int health,int tailnet,int mode) {
         if (health>=0) close(health);
         if (tailnet>=0) close(tailnet);
         if (prctl(PR_SET_PDEATHSIG,SIGKILL) || getppid()!=parent) _exit(1);
+        if (mode==2 && limit_reader()) _exit(1);
         return 1;
     }
     jobs[i]=pid;

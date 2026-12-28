@@ -118,7 +118,27 @@ dialog {overscroll-behavior:contain; color:inherit}
 #viewBody {max-height:55vh; overflow:auto; margin-bottom:16px}
 #viewBody img {display:block; width:100%; height:50vh; object-fit:contain}
 #viewBody div {display:flex; justify-content:space-between; gap:12px; padding:8px 0; border-top:1px solid var(--line)}
-#viewBody span {white-space:nowrap}
+#viewBody div span {white-space:nowrap}
+#viewer:has(.source,table,article) {width:min(100%,980px)}
+#viewBody table {table-layout:auto; width:max-content; min-width:100%}
+#viewBody td,#viewBody th {display:table-cell; text-align:left; white-space:pre; padding:7px 12px; border:1px solid var(--line)}
+#viewStatus {color:var(--muted); margin:6px 0 14px}
+#viewBody article {line-height:1.6; font-size:15px}
+#viewBody article h1 {display:block}
+#viewBody article p {margin:.65em 0}
+#viewBody article a:not([href]) {color:inherit; cursor:text; font-weight:inherit}
+#viewBody article a[href] {text-decoration:underline; text-underline-offset:3px}
+#viewBody article pre,.source,.digest {margin:0; background:#10141c; padding:12px; border-radius:10px; font:14px/1.65 ui-monospace,monospace; tab-size:4}
+#viewBody article a,.Function,.Info,.Property {color:var(--blue)}
+.digest {white-space:pre-wrap; margin-bottom:12px; user-select:all}
+.source {width:max-content; min-width:100%; counter-reset:line}
+.source code {display:block; min-height:1lh}
+.numbered::before {counter-increment:line; content:counter(line); display:inline-block; width:4ch; margin-right:2ch; text-align:right; color:var(--muted); user-select:none}
+.Keyword,.Type,.Operator {color:#c7a7ff}
+.StringLit,.Addition {color:var(--mint)}
+.Number,.Constant {color:#ffc074}
+.Comment {color:var(--muted); font-style:italic}
+.Deletion {color:var(--red)}
 dialog::backdrop {background:#03060bbb}
 .buttons {justify-content:flex-end; margin-top:20px}
 #detail {white-space:pre-wrap; max-height:28vh; overflow:auto; unicode-bidi:plaintext}
