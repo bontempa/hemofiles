@@ -1,0 +1,58 @@
+namespace hemofiles
+
+// The sandbox hides private folders from the server, which leaves their size
+// out of the folder above. A separate run outside it records only the totals.
+@derive(std.Json)
+priv struct Measured { path: str, bytes: u64 }
+
+priv fn measured(cache: str) -> Vec<Measured> needs { std.sys.Fs } {
+    if cache == "" { return [] }
+    let text = std.sys.Fs.read_text("$cache/measured.json") ?? return []
+    if text.len() > 65536 { return [] }
+    std.json.decode<Vec<Measured>>(text) ?? []
+}
+
+priv fn measure_tree(fd: i32, depth: u64, mut total: u64) -> bool needs { Linux } {
+    if depth > 64 { return false }
+    let stream = Linux.dir(fd)
+    if stream == 0 { return false }
+    defer Linux.end(stream)
+    let buf = std.bytes.Bytes.new()
+    buf.resize(256,0)
+    loop {
+        let n = Linux.next(stream,mut buf.slice_mut(0,256))
+        if n == 0 { return true }
+        if n < 0 { return false }
+        let name = buf.view_range(0,n.to_u64())
+        if name == b"." || name == b".." { continue }
+        let m = [0i64; 8]
+        let kind = Linux.peek(fd,name,mut m)
+        if kind == 1 { total += m[1].to_u64() }
+        if kind == -1 { return false }
+        if kind != 2 { continue }
+        let child = Linux.open(fd,name,1,0)
+        if child < 0 { return false }
+        defer Linux.close(child)
+        if !measure_tree(child,depth+1,mut total) { return false }
+    }
+}
+
+// --measure CACHE ROOT FOLDER...: folders are relative to ROOT, volume first.
+priv fn measure(args: Vec<str>) -> u8 needs { Linux, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 4 || !private_path(args[1],"") || !private_path(args[2],"") { return 2 }
+    let rows: Vec<Measured> = []
+    let failed = false
+    for i in 3..args.len() {
+        if !valid(args[i],true) { return 2 }
+        let fd = Linux.open(-1,"${args[2]}/${args[i]}",1,0)
+        let total: u64 = 0
+        if fd < 0 || !measure_tree(fd,0,mut total) {
+            std.sys.Stdio.eprintln("Cannot measure ${args[i]}")
+            failed = true
+        } else { rows.push(Measured { path: args[i].clone(), bytes: total }) }
+        if fd >= 0 { Linux.close(fd) }
+    }
+    std.sys.write_text("${args[1]}/measured.tmp",std.json.encode(rows)) ?? return 1
+    std.sys.Fs.rename("${args[1]}/measured.tmp","${args[1]}/measured.json") ?? return 1
+    if failed { 1 } else { 0 }
+}

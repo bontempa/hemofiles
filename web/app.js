@@ -33,7 +33,7 @@ const dates = new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'s
 const numbers = new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
 const collator = new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
 let fuzzy=false, ranked=false;
-let path='', query='', entries=[], sort='name', direction=1, request=0, busy=false, truncated=false;
+let path='', query='', entries=[], sort='name', direction=1, request=0, busy=false, truncated=false, pending=false, omitted=0;
 const parent = p => p.slice(0,p.lastIndexOf('/'));
 const url = (p,q='',match=false) => '#'+new URLSearchParams({path:p,...(q ? {q} : {}),...(q && match ? {fuzzy:1} : {})});
 function size(n) {
@@ -41,6 +41,13 @@ function size(n) {
   let unit=0;
   while (n>=1024 && unit<5) { n/=1024; unit++; }
   return numbers.format(n)+'\u00a0'+['B','KiB','MiB','GiB','TiB','PiB'][unit];
+}
+// A partial folder still shows what was counted; never a blank without a reason.
+function amount(entry) {
+  if(!entry.partial) return [size(entry.size),''];
+  if(pending) return [entry.size ? size(entry.size)+'…' : 'Counting…','Still counting'];
+  return entry.size ? ['≥\u00a0'+size(entry.size),'At least this much. Part of this folder cannot be read.']
+    : ['Not readable','This folder cannot be read.'];
 }
 function kind(entry) {
   if (entry.dir) return 'folder';
@@ -139,6 +146,37 @@ function breadcrumbs() {
 function state(text) {
   $('#state').hidden=!text; $('#state').textContent=text;
 }
+const fetchEntries=()=>api(query ? `search?path=${encodeURIComponent(path)}&q=${encodeURIComponent(query)}${fuzzy ? '&fuzzy=1' : ''}` : `list?path=${encodeURIComponent(path)}`);
+function accept(data) {
+  entries=data.entries; truncated=data.truncated; pending=!!data.pending; omitted=data.omitted||0;
+}
+// The server counts in short slices so it stays responsive. Ask until it is done.
+async function follow(id) {
+  let failures=0;
+  while(pending && id===request) {
+    await new Promise(done=>setTimeout(done,document.hidden ? 2000 : 150));
+    if(id!==request) return;
+    if(busy || dialog.open) continue;
+    let data;
+    try { data=await fetchEntries(); failures=0; }
+    catch { if(++failures<5) continue; if(id===request) { pending=false; render(); } return; }
+    if(id!==request) return;
+    if(busy || dialog.open) continue;
+    accept(data);
+    const rows=[...document.querySelectorAll('tbody tr')], byPath=new Map(entries.map(e=>[e.path,e]));
+    // Rows stay in place while counting, unless something appeared or vanished.
+    if(!pending || rows.length!==entries.length || rows.some(r=>!byPath.has(r.dataset.path))) {
+      for(const p of selected) if(!byPath.has(p)) selected.delete(p);
+      const focus=document.activeElement?.closest?.('tbody tr')?.dataset.path;
+      const spot=focus ? [...document.activeElement.closest('tr').querySelectorAll('a,input')].indexOf(document.activeElement) : -1;
+      render();
+      if(focus) [...document.querySelectorAll('tbody tr')].find(r=>r.dataset.path===focus)?.querySelectorAll('a,input')[spot]?.focus();
+    } else {
+      for(const r of rows) [r.cells[4].textContent,r.cells[4].title]=amount(byPath.get(r.dataset.path));
+      footer();
+    }
+  }
+}
 async function load(message='',warning=false) {
   if(busy) return;
   const id=++request;
@@ -166,15 +204,16 @@ async function load(message='',warning=false) {
     if(!path) throw new Error('No volumes available.');
     if(!next) history.replaceState(null,'',url(path,query,fuzzy));
     $('#context').hidden=!query; $('#matches').textContent=`${fuzzy ? 'Fuzzy results' : 'Results'} for “${query}”`;
-    const data=await api(query ? `search?path=${encodeURIComponent(path)}&q=${encodeURIComponent(query)}${fuzzy ? '&fuzzy=1' : ''}` : `list?path=${encodeURIComponent(path)}`);
+    const data=await fetchEntries();
     if(id!==request) return;
-    entries=data.entries; truncated=data.truncated;
+    accept(data);
     for(const button of document.querySelectorAll('[data-sort]')) button.disabled=false;
     const visible=new Set(entries.map(e=>e.path));
     for(const p of selected) if(!visible.has(p)) selected.delete(p);
     $('#mkdir').disabled=$('#upload').disabled=!!query || !data.writable;
     render();
     $('#connection').className=''; $('#connection').textContent='Connected';
+    if(pending) follow(id);
   } catch(error) {
     if(id!==request) return;
     $('#connection').textContent='Unavailable'; $('#connection').className='pending';
@@ -294,10 +333,11 @@ function row(entry) {
     name.setAttribute('aria-label',action.title);
   }
   action.setAttribute('aria-label',action.title);
-  for(const value of [label,name,type[0].toUpperCase()+type.slice(1),date,size(entry.size),action]) {
+  for(const value of [label,name,type[0].toUpperCase()+type.slice(1),date,amount(entry)[0],action]) {
     const cell=el('td'); cell.append(value); tr.append(cell);
   }
-  if(entry.size==null) tr.cells[4].title='Size unavailable';
+  tr.cells[4].title=amount(entry)[1];
+  tr.dataset.path=entry.path;
   return tr;
 }
 function render() {
@@ -312,11 +352,15 @@ function render() {
   });
   $('tbody').replaceChildren(...entries.map(row));
   updateSelection();
-  state(entries.length ? '' : query ? 'No matching names. Try another search.' : 'This folder is empty.');
+  footer();
+}
+function footer() {
+  const hidden=omitted ? `${omitted} protected or linked item${omitted===1?'':'s'} not shown` : '';
+  state(entries.length ? '' : pending ? (query ? 'Searching…' : 'Loading files…') : query ? 'No matching names. Try another search.' : hidden ? `Nothing to show here. ${hidden}.` : 'This folder is empty.');
   const folders=entries.filter(e=>e.dir).length, files=entries.length-folders;
   $('#stats').hidden=false;
   $('#stats').replaceChildren(el('span',`${folders} folder${folders===1?'':'s'} · ${files} file${files===1?'':'s'}`),
-    el('span',truncated ? 'Partial results · Refine your search' : 'Hidden files included'));
+    el('span',pending ? (query ? 'Searching…' : 'Counting folder sizes…') : query && truncated ? 'Some folders were skipped or changed' : hidden || (truncated ? 'Some items could not be read' : 'Hidden files included')));
 }
 for(const b of document.querySelectorAll('[data-sort]')) b.onclick=()=>{
   direction=!ranked && sort===b.dataset.sort ? -direction : 1; ranked=false; sort=b.dataset.sort; render();

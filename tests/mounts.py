@@ -86,6 +86,24 @@ with ExitStack() as stack:
         api('delete',{'path':h.HDD+'/'+path,'confirm':True},403)
         api('move',{'path':h.HDD+'/'+path,'to':h.SSD+'/gone'},403)
         assert (a/path).read_text()=='keep'
+    # A protected mount is never listed; only its measured total is counted.
+    (a/'holder/private').mkdir(parents=True); mount(a/'holder/private')
+    (a/'holder/private/deep').mkdir()
+    (a/'holder/private/deep/data').write_bytes(b'x'*1000); (a/'holder/private/link').symlink_to(key)
+    held=lambda: next(x for x in api('list?path='+h.HDD)['entries'] if x['name']=='holder')
+    assert (held()['size'],held()['partial'])==(0,True)
+    cache=root/'.hemofiles-index'
+    measure=lambda *paths: sp.run(['./hemofiles','--measure',cache,root,*paths]).returncode
+    assert measure(h.HDD+'/holder/private')==0
+    assert (held()['size'],held()['partial'])==(1000,False)
+    inside=api('list?path='+h.HDD+'/holder')
+    assert inside['entries']==[] and inside['omitted']==1 and not inside['pending']
+    api('list?path='+h.HDD+'/holder/private',status=404)
+    api('download?path='+h.HDD+'/holder/private/deep/data',status=404)
+    assert (cache/'measured.json').stat().st_mode&0o777==0o600
+    assert measure(h.HDD+'/holder/missing')==1 and held()['partial']
+    assert measure('../escape')==2 and measure(h.HDD+'/../x')==2
+    (cache/'measured.json').write_text('[{"path":1}'); assert held()['partial']
     src=h.HDD+'/tree'; dst=h.SSD+'/tree'
     api('copy',{'path':src,'to':src+'/sub/nest'},409)
     api('copy',{'path':src,'to':dst})
@@ -119,7 +137,9 @@ with ExitStack() as stack:
         if partial: break
         assert time.monotonic()<deadline
         time.sleep(.001)
-    os.killpg(p.pid,signal.SIGKILL); p.wait(); conn.close(); start()
+    os.killpg(p.pid,signal.SIGKILL); p.wait(); conn.close()
+    while sp.run(['pgrep','-g',str(p.pid)],stdout=sp.DEVNULL).returncode==0: time.sleep(.01)  # its worker holds the cache lock
+    start()
     assert not (b/'bulk').exists() and len(list(bulk.iterdir()))==2000 and partial.exists()
     api('list?path='+h.SSD+'/'+partial.name,status=404)
     # Lose write permission on the source parent after the copy starts.
@@ -147,4 +167,4 @@ with ExitStack() as stack:
     sp.run(['umount','-l',a],check=True)
     api('download?path='+h.HDD+'/underlying',status=503)
     stop(p); start(reject=True)
-    print('PASS strict devices, bind alias, nested mounts, symlink, permissions, tree and file moves, recovery, ENOSPC, SIGKILL, no replay, detached root')
+    print('PASS strict devices, bind alias, nested mounts, measured sizes, symlink, permissions, tree and file moves, recovery, ENOSPC, SIGKILL, no replay, detached root')

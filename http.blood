@@ -94,7 +94,7 @@ priv fn parse(text: str) -> Option<Request> {
 priv struct Session {
     open: bool = false
     peer: u32 = 0
-    index: FolderIndex = FolderIndex {}
+    indexes: Vec<FolderIndex> = []
     id: str = ""
     expires: u64 = 0
     reset: u64 = 0
@@ -166,7 +166,7 @@ priv fn login(token: str, peer: u32, data: [u8], mut session: Session) -> Reply 
         if !same(input.token,token) { session.failures += 1; return problem(401,"Invalid token") }
     }
     let bytes = std.sys.Random.bytes(32) ?? return problem(503,"Randomness unavailable")
-    clear_index(mut session.index)
+    clear_indexes(mut session.indexes)
     Linux.revoke()
     session.peer = peer
     session.id = std.enc.hex_str(bytes)
@@ -191,7 +191,7 @@ priv fn dispatch(store: Store, token: str, mut session: Session, r: Request, dat
                 Linux.revoke()
                 session.id = ""
                 session.expires = 0
-                clear_index(mut session.index)
+                clear_indexes(mut session.indexes)
                 let result = ok()
                 result.extra = session_header("")
                 return result
@@ -208,10 +208,14 @@ priv fn dispatch(store: Store, token: str, mut session: Session, r: Request, dat
         "/style.css" => asset("web/style.css","text/css; charset=utf-8"),
         "/healthz" => json("{\"status\":\"ok\"}"),
         "/api/volumes" => capacity(store,session.open),
-        "/api/list" => browse_cached(store,r.path,"",false,mut session.index),
+        "/api/list" => {
+            let at = index_for(r.path,mut session.indexes)
+            browse_cached(store,r.path,"",false,mut session.indexes[at])
+        },
         "/api/search" => {
             if r.query.trim() == "" || r.query.len() > 255 { return problem(400,"Enter a search term") }
-            browse_cached(store,r.path,r.query,r.ranked,mut session.index)
+            let at = index_for(r.path,mut session.indexes)
+            browse_cached(store,r.path,r.query,r.ranked,mut session.indexes[at])
         },
         "/api/inspect" => media_inspect(store,r.path),
         "/api/preview" => media_preview(store,r.path),

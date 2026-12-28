@@ -1,6 +1,6 @@
 namespace hemofiles
 
-// One breadth-first index per serving session. Never retain child descriptors
+// A few breadth-first indexes per serving session, one per open folder. Never retain child descriptors
 // as authority: re-open from the pinned disk even when resuming a directory.
 priv struct Folder {
     path: str
@@ -45,12 +45,37 @@ priv struct FolderIndex {
     ep: i32 = -1
     broken: bool = false
     full: bool = false
+    dirty: bool = false // changed during a scan that spans requests
+    gaps: bool = false // something is not listed, though it may be counted
+    omitted: u64 = 0 // the same, directly in the root
+    used: u64 = 0
+    measured: Vec<Measured> = []
+}
+
+// Two devices looking at different folders must not restart each other's scan.
+priv fn index_for(path: str, mut all: Vec<FolderIndex>) -> u64 needs { Linux, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let pick: u64 = 0
+    let found = for i in 0..all.len() {
+        if !all[i].dirs.is_empty() && all[i].dirs[0].path == path { pick = i; break true }
+        if all[i].used < all[pick].used { pick = i }
+    } else { false }
+    if !found {
+        if all.len() < 4 { pick = all.len(); all.push(FolderIndex {}) }
+        else { clear_index(mut all[pick]) }
+    }
+    all[pick].used = now
+    pick
+}
+
+priv fn clear_indexes(mut all: Vec<FolderIndex>) needs { Linux, std.sys.Fs } {
+    for i in 0..all.len() { clear_index(mut all[i]) }
 }
 
 priv fn clear_index(mut ix: FolderIndex) needs { Linux, std.sys.Fs } {
     if ix.stream != 0 { Linux.end(ix.stream) }
     if ix.ifd >= 0 { std.sys.pal_watch_linux_close(ix.ifd,ix.ep) }
-    ix = FolderIndex {}
+    ix = FolderIndex { used: ix.used }
 }
 
 // Includes modifications to file contents: parent mtime alone is not enough.
@@ -60,9 +85,8 @@ priv fn changed(ix: FolderIndex) -> bool needs { std.sys.Fs } {
     std.sys.pal_watch_linux_wait(ix.ep,0) ?? true
 }
 
-priv fn start_index(path: str, meta: [i64], mut ix: FolderIndex) needs { std.sys.Clock, std.sys.Fs } {
+priv fn start_index(path: str, meta: [i64], mut ix: FolderIndex) needs { std.sys.Fs } {
     ix.dirs.push(Folder { path: path.clone(), parent: 0, depth: 0, dev: meta[5], ino: meta[6], hidden: false })
-    ix.expires = std.sys.Clock.now()+30_000_000_000
     let h = std.sys.pal_watch_linux_open() ?? return
     ix.ifd = h.ifd
     ix.ep = h.ep
@@ -81,8 +105,8 @@ priv fn sizing(ix: FolderIndex, parent: u64, needle: str) -> bool {
     false
 }
 
-priv fn reusable(ix: FolderIndex, path: str, meta: [i64], needle: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
-    if ix.dirs.is_empty() || ix.ifd < 0 || std.sys.Clock.now() >= ix.expires || changed(ix) { return false }
+priv fn reusable(ix: FolderIndex, path: str, meta: [i64], needle: str) -> bool needs { std.sys.Clock } {
+    if ix.dirs.is_empty() || std.sys.Clock.now() >= ix.expires { return false }
     let root = ix.dirs[0]
     if root.path != path || root.dev != meta[5] || root.ino != meta[6] { return false }
     // Do not let an unfinished listing spend search time inside exclusions.
@@ -91,6 +115,25 @@ priv fn reusable(ix: FolderIndex, path: str, meta: [i64], needle: str) -> bool n
     }
     for parent in ix.skipped { if sizing(ix,parent,needle) { return false } }
     true
+}
+
+// Links and special files hold no bytes of their own here. A hard-linked file
+// does, and another mount may have been measured from outside the sandbox.
+priv fn leave_out(store: Store, fd: i32, name: str, path: str, mut ix: FolderIndex) needs { Linux } {
+    let m = [0i64; 8]
+    let kind = Linux.peek(fd,name,mut m)
+    if kind == -2 { return }
+    ix.gaps = true
+    if ix.cursor == 0 { ix.omitted += 1 }
+    if kind == 0 { return }
+    if kind == 1 && m[1] >= 0 && (m[5] != store.token_dev || m[6] != store.token_ino) {
+        add_bytes(mut ix.dirs[ix.cursor],m[1].to_u64())
+        return
+    }
+    if kind == 2 {
+        for p in ix.measured { if p.path == path { add_bytes(mut ix.dirs[ix.cursor],p.bytes); return } }
+    }
+    miss(mut ix)
 }
 
 priv fn miss(mut ix: FolderIndex) {
@@ -105,7 +148,7 @@ priv fn add_bytes(mut f: Folder, n: u64) {
 priv fn record(store: Store, fd: i32, name: str, needle: str, mut ix: FolderIndex) needs { Linux } {
     let at = ix.cursor
     let path = "${ix.dirs[at].path}/$name"
-    if !safe_name(name) || path.len() > 4095 { miss(mut ix); return }
+    if !safe_name(name) || path.len() > 4095 { leave_out(store,fd,name,path,mut ix); return }
     let hidden = ix.dirs[at].hidden || excluded(path)
     if hidden && !ix.dirs[at].hidden {
         if !sizing(ix,at,needle) {
@@ -116,10 +159,10 @@ priv fn record(store: Store, fd: i32, name: str, needle: str, mut ix: FolderInde
         ix.included.push(at)
     }
     let child = Linux.open(fd,name,0,0)
-    if child < 0 { miss(mut ix); return }
+    if child < 0 { leave_out(store,fd,name,path,mut ix); return }
     defer Linux.close(child)
     let m = [0i64; 8]
-    if !inspect(store,child,mut m) { miss(mut ix); return }
+    if !inspect(store,child,mut m) { leave_out(store,fd,name,path,mut ix); return }
     let folder: u64 = 0
     if m[0] == 2 {
         folder = ix.dirs.len()
@@ -190,33 +233,35 @@ priv fn advance(store: Store, needle: str, mut ix: FolderIndex) needs { Linux, s
     }
 }
 
+@derive(Copy)
+priv struct Sum { bytes: u64, partial: bool }
+
 // Recompute only the directory rollup, never fold partial sums into the
-// persistent file counters. A pending branch affects only its ancestors.
-priv fn totals(ix: FolderIndex) -> Vec<Option<u64>> {
-    let sums: Vec<Option<u64>> = []
-    for f in ix.dirs {
-        if f.done && f.known { sums.push(.Some(f.bytes)) } else { sums.push(.None) }
-    }
+// persistent file counters. A pending or unreadable branch marks its ancestors
+// as partial; the bytes counted so far remain a usable lower bound.
+priv fn totals(ix: FolderIndex) -> Vec<Sum> {
+    let sums: Vec<Sum> = []
+    for f in ix.dirs { sums.push(Sum { bytes: f.bytes, partial: !f.done || !f.known }) }
     let i = sums.len()
     while i > 1 {
         i -= 1
         let parent = ix.dirs[i].parent
-        if sums[i] is .Some(n) && sums[parent] is .Some(prev) && n <= std.u64.MAX-prev {
-            sums[parent] = .Some(prev+n)
-        } else { sums[parent] = .None }
+        let room = std.u64.MAX-sums[parent].bytes
+        if sums[i].partial || sums[i].bytes > room { sums[parent].partial = true }
+        sums[parent].bytes += std.num.min(sums[i].bytes,room)
     }
     sums
 }
 
-test "pending subtrees and overflow never produce plausible folder sizes" {
+test "pending subtrees and overflow are marked partial" {
     let ix = FolderIndex {}
     ix.dirs.push(Folder { path: "root", parent: 0, depth: 0, dev: 1, ino: 1, hidden: false, done: true })
     ix.dirs.push(Folder { path: "root/a", parent: 0, depth: 1, dev: 1, ino: 2, hidden: false, bytes: 4, done: true })
     ix.dirs.push(Folder { path: "root/b", parent: 0, depth: 1, dev: 1, ino: 3, hidden: false, bytes: 7 })
     let partial = totals(ix)
-    assert partial[0] is .None && partial[1] is .Some(n) && n == 4 && partial[2] is .None
+    assert partial[0].partial && partial[0].bytes == 11 && !partial[1].partial && partial[1].bytes == 4 && partial[2].partial
     ix.dirs[2].done = true
-    assert totals(ix)[0] is .Some(sum) && sum == 11
+    assert !totals(ix)[0].partial && totals(ix)[0].bytes == 11
     ix.dirs[2].bytes = std.u64.MAX
-    assert totals(ix)[0] is .None
+    assert totals(ix)[0].partial && totals(ix)[0].bytes == std.u64.MAX
 }

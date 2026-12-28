@@ -208,6 +208,7 @@ priv fn private_path(path: str, root: str) -> bool {
 pub fn main() -> u8 {
     provide { std.sys.Host, Linux } {
         let given = std.os.args()
+        if given.len() > 0 && given[0] == "--measure" { return measure(given) }
         // Same positions as the login profile, with an empty credential path.
         let open = given.len() > 2 && given[2] == "--passwordless"
         let args: Vec<str> = []

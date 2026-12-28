@@ -51,29 +51,29 @@ priv fn fold_candidate(ix: FolderIndex, name: str, at: u64, m: [i64]) -> str {
 
 // Reuse a rollup only after every direct byte count and tree edge agrees.
 // Folder indices are assigned in BFS order; no stored index is dereferenced.
-priv fn reconciled(ix: FolderIndex) -> Vec<Option<u64>> {
+priv fn reconciled(ix: FolderIndex) -> Vec<Sum> {
     if ix.cursor != ix.dirs.len() || ix.broken || ix.last.dirs.len() != ix.dirs.len() { return totals(ix) }
-    let sums: Vec<Option<u64>> = []
+    let sums: Vec<Sum> = []
     for i in 0..ix.dirs.len() {
         let d = ix.dirs[i]
         let p = ix.last.dirs[i]
         if !d.known || d.dev != p.dev || d.ino != p.ino || d.parent != p.parent || d.bytes != p.direct {
             return totals(ix)
         }
-        sums.push(.Some(p.total))
+        sums.push(Sum { bytes: p.total, partial: false })
     }
     sums
 }
 
-priv fn checkpoint(cache: str, sums: [Option<u64>], mut ix: FolderIndex) needs { std.sys.Fs } {
-    if cache == "" || ix.saved || ix.broken || ix.cursor != ix.dirs.len() || ix.full || ix.ifd < 0 { return }
+priv fn checkpoint(cache: str, sums: [Sum], mut ix: FolderIndex) needs { std.sys.Fs } {
+    if cache == "" || ix.saved || ix.broken || ix.cursor != ix.dirs.len() || ix.full || ix.dirty || ix.ifd < 0 { return }
     ix.saved = true
     if ix.dirs.len() > 8192 || excluded(ix.dirs[0].path) { ix.last = Snapshot {}; return }
     let s = Snapshot { root: ix.dirs[0].path.clone() }
     for i in 0..ix.dirs.len() {
-        let .Some(total) = sums[i] else { return }
+        if sums[i].partial { return }
         let d = ix.dirs[i]
-        s.dirs.push(Rollup { parent: d.parent, dev: d.dev, ino: d.ino, direct: d.bytes, total })
+        s.dirs.push(Rollup { parent: d.parent, dev: d.dev, ino: d.ino, direct: d.bytes, total: sums[i].bytes })
     }
     // For broad trees persist only directory identities and sizes; never
     // serialize a 300k-row vector just to discover it exceeds the cap.

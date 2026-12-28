@@ -122,7 +122,7 @@ class Persistent(unittest.TestCase):
         try:
             self.launch()
             self.assertEqual(self.entries(h.HDD, 'sky', truncated=True), {})
-            self.assertIsNone(self.entries(h.HDD, truncated=True)[h.HDD + '/Summer']['size'])
+            self.assertTrue(self.entries(h.HDD, truncated=True)[h.HDD + '/Summer']['partial'])
         finally:
             self.folder.chmod(0o700)
         self.assertEqual(self.size(), 3)
@@ -218,7 +218,7 @@ class Persistent(unittest.TestCase):
         self.file.rename(self.folder / 'moved')
         partial = json.loads(self.call('list', path=h.HDD)[1])
         self.assertTrue(partial['truncated'])
-        self.assertIsNone(partial['entries'][0]['size'])
+        self.assertTrue(partial['entries'][0]['partial'])
 
     def test_kv_recovery(self):
         self.launch()

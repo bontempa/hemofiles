@@ -63,10 +63,20 @@ priv fn refresh_file(store: Store, path: str, mut ix: FolderIndex) -> bool needs
 }
 
 priv fn reconcile_events(store: Store, mut ix: FolderIndex) -> bool needs { Linux, std.sys.Fs } {
-    if !changed(ix) { return true }
-    if ix.broken || ix.cursor != ix.dirs.len() { return false }
     let data = std.bytes.Bytes.new()
     data.resize(8192,0)
+    if ix.cursor != ix.dirs.len() {
+        // Finish first, or a steady writer would restart a long scan forever.
+        for _ in 0..64 {
+            if !changed(ix) { break }
+            ix.dirty = true
+            if std.sys.pal_watch_linux_read(ix.ifd,mut data.slice_mut(0,8192)) <= 0 { break }
+        }
+        return true
+    }
+    if ix.dirty { return false }
+    if !changed(ix) { return true }
+    if ix.broken { return false }
     let n = std.sys.pal_watch_linux_read(ix.ifd,mut data.slice_mut(0,8192))
     let batch = watch.Coalescer.new()
     if n <= 0 || !collect(ix,data,n.to_u64(),mut batch) { return false }
@@ -74,5 +84,5 @@ priv fn reconcile_events(store: Store, mut ix: FolderIndex) -> bool needs { Linu
     let count = batch.flush(mut events)
     if count == 0 || count > 8 { return false }
     for event in events { if !refresh_file(store,event.path,mut ix) { return false } }
-    !changed(ix)
+    true
 }

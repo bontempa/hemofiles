@@ -96,6 +96,17 @@ int hf_space(int fd, uint64_t *out, size_t n) {
     out[1] = st.f_bavail * st.f_frsize;
     return 0;
 }
+// Describe an entry that cannot be opened: links, other mounts, special files.
+int hf_peek(int fd, const uint8_t *s, size_t len, int64_t *out, size_t n) {
+    char p[PATH_MAX];
+    struct stat st;
+    if (n < 8 || path(p,s,len) || strchr(p,'/')) return -1;
+    if (fstatat(fd,p,&st,AT_SYMLINK_NOFOLLOW)) return errno == ENOENT ? -2 : -1;
+    out[1] = st.st_size;
+    out[5] = st.st_dev;
+    out[6] = st.st_ino;
+    return S_ISDIR(st.st_mode) ? 2 : S_ISREG(st.st_mode) ? 1 : 0;
+}
 uintptr_t hf_dir(int fd) {
     int d = openat(fd,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     if (d < 0) return 0;

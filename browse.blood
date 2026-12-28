@@ -19,7 +19,8 @@ priv struct Entry {
     name: str
     path: str
     dir: bool
-    size: Option<u64>
+    size: u64
+    partial: bool = false
     modified: i64
     writable: bool
 }
@@ -45,13 +46,17 @@ priv fn browse_cached(store: Store, path: str, query: str, ranked: bool, mut ix:
         start_index(path,m,mut ix)
         ix.ranked = ranked
         ix.last = restore(store.cache,path)
+        ix.measured = measured(store.cache)
     }
-    advance(store,needle,mut ix)
+    if ix.cursor < ix.dirs.len() {
+        advance(store,needle,mut ix)
+        ix.expires = std.sys.Clock.now()+30_000_000_000
+    }
     let sums = reconciled(ix)
     checkpoint(store.cache,sums,mut ix)
     let entries: Vec<Entry> = []
-    let truncated = ix.broken || ix.cursor < ix.dirs.len()
-    let stale = false
+    let pending = ix.cursor < ix.dirs.len() && !ix.full
+    let truncated = ix.broken || ix.gaps || ix.dirty || ix.cursor < ix.dirs.len()
     let hits = if ranked { rank_names(ix,needle,mut truncated) } else { [] }
     let count = if ranked { hits.len() } else { ix.rows.len() }
     for i in 0..count {
@@ -64,32 +69,31 @@ priv fn browse_cached(store: Store, path: str, query: str, ranked: bool, mut ix:
         if entries.len() == 1000 { truncated = true; break }
         // Treat the index as candidates, not permissions or live metadata.
         let child = lookup(store,p,0)
-        if child < 0 { stale = true; break }
+        if child < 0 { ix.dirty = true; truncated = true; continue }
         defer Linux.close(child)
         let info = [0i64; 8]
-        if !inspect(store,child,mut info) || (info[0] == 2) != (row.folder != 0) { stale = true; break }
-        let dir = row.folder != 0
-        if info[5] != row.dev || info[6] != row.ino {
-            stale = true; break
-        }
-        let size: Option<u64> = if dir { sums[row.folder] } else { .Some(info[1].to_u64()) }
-        if size is .None { truncated = true }
+        if !inspect(store,child,mut info) { ix.dirty = true; truncated = true; continue }
+        let dir = info[0] == 2
+        let sum = Sum { bytes: info[1].to_u64(), partial: false }
+        if info[5] != row.dev || info[6] != row.ino || dir != (row.folder != 0) {
+            // Replaced since the scan: show it as it is now, count it next time.
+            ix.dirty = true
+            if dir { sum = Sum { bytes: 0, partial: true } }
+        } else if dir { sum = sums[row.folder] }
+        if sum.partial { truncated = true }
         let writable = m[7] != 0 && info[7] != 0
         if row.parent != 0 {
             let parent = lookup(store,ix.dirs[row.parent].path,1)
             writable = parent >= 0 && Linux.permit(parent,1) != 0 && info[7] != 0
             if parent >= 0 { Linux.close(parent) }
         }
-        entries.push(Entry { name: row.name.clone(), path: p, dir, size, modified: info[2], writable })
+        entries.push(Entry { name: row.name.clone(), path: p, dir, size: sum.bytes, partial: sum.partial, modified: info[2], writable })
     }
-    if stale || changed(ix) {
-        clear_index(mut ix)
-        return json("{\"entries\":[],\"truncated\":true}")
-    }
-    if ix.ifd < 0 || ix.full || (ix.broken && ix.cursor == ix.dirs.len()) { clear_index(mut ix) }
-    json("{\"writable\":${m[7] != 0},\"entries\":${std.json.encode(entries)},\"truncated\":${truncated}}")
+    let omitted = ix.omitted
+    if ix.full || (ix.cursor == ix.dirs.len() && (ix.ifd < 0 || ix.broken)) { clear_index(mut ix) }
+    json("{\"writable\":${m[7] != 0},\"entries\":${std.json.encode(entries)},\"truncated\":$truncated,\"pending\":$pending,\"omitted\":$omitted}")
 }
-test "unavailable size is explicit null" {
-    let row = Entry { name: "d", path: "HDD-Storage/d", dir: true, size: .None, modified: 0, writable: false }
-    assert std.json.encode(row).contains("\"size\":null")
+test "an incomplete size says so" {
+    let row = Entry { name: "d", path: "HDD-Storage/d", dir: true, size: 7, partial: true, modified: 0, writable: false }
+    assert std.json.encode(row).contains("\"size\":7,\"partial\":true")
 }

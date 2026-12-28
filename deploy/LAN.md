@@ -75,6 +75,19 @@ The unit launches this argument sequence **inside** a private bwrap filesystem:
   control. Audit filesystem permissions independently, including private app
   data elsewhere on these disks. See [transfer recovery](README.md#transfer-and-recovery-runbook).
 
+## Sizes of hidden folders
+
+A folder covered by the unit's empty bind is not counted, so the folder above it
+shows `≥`. To include it, run the program outside the sandbox from time to time:
+
+```
+/opt/hemofiles/hemofiles --measure /var/cache/hemofiles /media "HDD-Storage/Backup/Time Machine"
+```
+
+It writes only the total to `measured.json` in the cache directory. The server
+reads that file and still cannot open the folder. Folders are relative to the
+root and start with a volume.
+
 ## Without a password
 
 Replace `--login-file /config/login` with `--passwordless` and drop the `/config`

@@ -2,6 +2,8 @@
 import json
 import os
 import shutil
+import threading
+import time
 import unittest
 
 import test_acceptance as harness
@@ -61,7 +63,7 @@ class Index(unittest.TestCase):
             nested.chmod(0)
             try:
                 self.assertEqual(self.result(path, 'name'), (True, {}))
-                self.assertIsNone(self.result(path)[1][path + '/a']['size'])
+                self.assertTrue(self.result(path)[1][path + '/a']['partial'])
             finally:
                 nested.chmod(0o700)
         (nested / 'renamed').unlink()
@@ -71,7 +73,107 @@ class Index(unittest.TestCase):
         self.assertEqual(self.result(path, 'token'), (True, {}))
         truncated, rows = self.result(path)
         self.assertTrue(truncated)
-        self.assertIsNone(rows[path + '/a']['size'])
+        self.assertEqual((rows[path + '/a']['size'], rows[path + '/a']['partial']), (0, False))
+
+    def listing(self, path):
+        result = json.loads(self.call('list', path=path)[1])
+        return result, {e['name']: (e['size'], e['partial']) for e in result['entries']}
+
+    def test_unlisted_items_do_not_blank_sizes(self):
+        path = 'SSD-Storage/odd'
+        root = self.root / path
+        inner = root / 'top' / 'inner'
+        inner.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, root)
+        (inner / 'plain').write_bytes(b'12345')
+        (inner / 'link').symlink_to('/etc')
+        (inner / 'dangling').symlink_to('missing')
+        (inner / 'one').write_bytes(b'123')
+        os.link(inner / 'one', inner / 'two')
+        os.mkfifo(inner / 'pipe')
+        (inner / 'back\\slash').write_bytes(b'1234')
+        result, rows = self.listing(path)
+        self.assertEqual(rows, {'top': (15, False)})
+        self.assertEqual((result['pending'], result['omitted']), (False, 0))
+        result, rows = self.listing(path + '/top/inner')
+        self.assertEqual(rows, {'plain': (5, False)})
+        self.assertEqual(result['omitted'], 6)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root reads everything')
+    def test_unreadable_folder_keeps_the_rest(self):
+        path = 'SSD-Storage/closed'
+        root = self.root / path
+        shut = root / 'top' / 'shut'
+        shut.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, root)
+        (root / 'top' / 'open').write_bytes(b'1234567')
+        shut.chmod(0)
+        self.addCleanup(shut.chmod, 0o700)
+        result, rows = self.listing(path)
+        self.assertEqual(rows, {'top': (7, True)})
+        self.assertFalse(result['pending'])
+
+    def test_listing_survives_steady_writes(self):
+        path = 'SSD-Storage/active'
+        root = self.root / path
+        for i in range(200):
+            (root / 'still' / str(i)).mkdir(parents=True)
+            (root / 'still' / str(i) / 'f').write_bytes(b'abc')
+        (root / 'grow').mkdir()
+        self.addCleanup(shutil.rmtree, root)
+        stop = threading.Event()
+
+        def churn():
+            n = 0
+            with open(root / 'grow' / 'log', 'ab', 0) as f:
+                while not stop.is_set():
+                    f.write(b'x')
+                    n += 1
+                    if n % 50 == 0:  # also create and delete names
+                        extra = root / 'grow' / f'part{n}'
+                        extra.touch()
+                        extra.unlink()
+                    time.sleep(.0005)
+
+        writer = threading.Thread(target=churn)
+        writer.start()
+        try:
+            for _ in range(25):
+                result, rows = self.listing(path)
+                self.assertEqual(set(rows), {'still', 'grow'})
+                self.assertEqual(rows['still'], (600, False))
+                self.assertFalse(result['pending'])
+        finally:
+            stop.set()
+            writer.join()
+        self.assertEqual(self.listing(path)[1]['grow'], ((root / 'grow' / 'log').stat().st_size, False))
+
+    def test_two_folders_and_writes_during_a_long_scan(self):
+        roots = [self.root / 'HDD-Storage' / name for name in ('left', 'right')]
+        for root in roots:
+            (root / 'many').mkdir(parents=True)
+            self.addCleanup(shutil.rmtree, root)
+            for i in range(21000):  # more than one request may visit
+                (root / 'many' / str(i)).touch()
+            (root / 'many' / 'data').write_bytes(b'123456')
+        for name in ('w', 'x', 'y', 'z'):  # fill every slot first
+            (self.root / 'SSD-Storage' / name).mkdir()
+            self.addCleanup((self.root / 'SSD-Storage' / name).rmdir)
+            self.listing('SSD-Storage/' + name)
+        done = {}
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            for root in roots:
+                (root / 'many' / 'data').write_bytes(b'123456')
+                name = root.name
+                if name not in done:
+                    result, rows = self.listing('HDD-Storage/' + name)
+                    self.assertIn('many', rows)
+                    if not result['pending']:
+                        done[name] = rows['many']
+            if len(done) == 2:
+                break
+        self.assertEqual(done, {'left': (6, False), 'right': (6, False)})
 
     def test_row_cap(self):
         path = 'eMMC-Storage/cap'
@@ -101,7 +203,7 @@ class Index(unittest.TestCase):
         self.assertTrue(partial)
         self.assertEqual(set(rows), {path + '/huge', path + '/peer'})
         self.assertEqual(rows[path + '/peer']['size'], 2)
-        self.assertIsNone(rows[path + '/huge']['size'])
+        self.assertTrue(rows[path + '/huge']['partial'])
         self.assertEqual(harness.request(self.port, 'GET', '/healthz')[0], 200)
         (huge / '.marked').rename(huge / '.updated')
         for _ in range(20):
