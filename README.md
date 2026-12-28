@@ -1,5 +1,9 @@
 # hemofiles
 
+[![CI](https://github.com/bontempa/hemofiles/actions/workflows/ci.yml/badge.svg)](https://github.com/bontempa/hemofiles/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/version-0.1.0-blue)](package.blood)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 hemofiles is a web file manager for the disks of one Linux machine. Browse, search, upload, download, copy, move and delete from a computer or phone. It is a single program written in [Blood](https://github.com/anomalyco/blood), with a small web page and no database server.
 
 ![The file list with folder sizes and disk usage](docs/overview.png)
@@ -19,6 +23,12 @@ hemofiles is a web file manager for the disks of one Linux machine. Browse, sear
 - **Delete is permanent.** There is no trash and no undo.
 - **It speaks plain HTTP.** Keep it on the machine itself, behind the SSH tunnel, or on a network you trust. Never put it on the internet.
 - It has been used on one Arch Linux machine. Try it on copies first and keep backups.
+
+## Releases
+
+CI builds and tests Linux amd64 and arm64 archives on temporary files. It also runs Chromium on amd64. Pushing a `vX.Y.Z` tag publishes both tested archives and `SHA256SUMS` to [Releases](https://github.com/bontempa/hemofiles/releases).
+
+Download the archive for your processor and `SHA256SUMS`. Run `sha256sum -c SHA256SUMS --ignore-missing`, extract the archive and change into its directory before trying the example below. The binary needs glibc, libxcrypt and libsodium (Ubuntu 24.04: `libc6 libcrypt1 libsodium23`). Keep `web/` and `hemocore/` beside the binary.
 
 ## Build
 
