@@ -33,14 +33,19 @@ class Transfers(harness.Hemofiles):
             time.sleep(.005)
         self.assertFalse(self.pending())
 
-    def descriptors(self):
+    def has_descriptor(self, matches):
         pid = self.proc.pid
         jobs = Path(f'/proc/{pid}/task/{pid}/children').read_text().split()
         for job in [pid, *jobs]:
             deadline = time.monotonic() + .25
             while True:
                 try:
-                    yield from Path(f'/proc/{job}/fd').iterdir()
+                    for fd in Path(f'/proc/{job}/fd').iterdir():
+                        try:
+                            if matches(fd):
+                                return True
+                        except FileNotFoundError:
+                            continue
                     break
                 except FileNotFoundError:
                     break
@@ -59,14 +64,10 @@ class Transfers(harness.Hemofiles):
                         raise
                     time.sleep(.005)
 
-    def pending(self):
-        for fd in self.descriptors():
-            try:
-                if str(fd.readlink()).endswith(' (deleted)') and fd.stat().st_size:
-                    return True
-            except FileNotFoundError:
-                pass
         return False
+
+    def pending(self):
+        return self.has_descriptor(lambda fd: str(fd.readlink()).endswith(' (deleted)') and fd.stat().st_size)
 
     def wait_for_write(self):
         deadline = time.monotonic() + 2
@@ -179,13 +180,7 @@ class Transfers(harness.Hemofiles):
         return r
 
     def serving(self, path):
-        for fd in self.descriptors():
-            try:
-                if fd.readlink() == self.root / path:
-                    return True
-            except FileNotFoundError:
-                pass
-        return False
+        return self.has_descriptor(lambda fd: fd.readlink() == self.root / path)
 
     def test_long_download(self):
         path = harness.HDD + '/paced'
