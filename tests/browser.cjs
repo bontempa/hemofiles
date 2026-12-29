@@ -357,8 +357,14 @@ async function regressions(browser, origin, token, root, pid) {
       await page.click('#copy'); await field.fill(path); await page.click('#accept');
       await until(()=>fs.readdirSync(disk).some(name=>name.startsWith('.hf-stage-')),'copy did not enter private staging');
       assert.equal(await page.locator('#cancel').textContent(),'Stop transfer');
+      const failed=page.waitForEvent('requestfailed',req=>req.method()==='POST' &&
+        new URL(req.url()).pathname==='/api/copy' && req.postDataJSON().to===path+'/a');
       if(stop==='button') await page.click('#cancel'); else await page.keyboard.press('Escape');
+      assert.equal((await failed).failure().errorText,'net::ERR_ABORTED');
       await notice.getByText(/Stop requested. 0 of 2 confirmed complete/).waitFor();
+      // Fetch can reject before Chromium closes the connection. Keep the stage
+      // paused until the actual transfer socket reports its peer's shutdown.
+      await until(()=>fs.existsSync(join(disk,'.fixture-peer-closed')),'aborted copy did not disconnect at the server');
       fs.writeFileSync(join(disk,'.fixture-release-stage'),'');
       await until(()=>!workersRunning(),'copy worker did not settle');
       assert.equal(writes.length,before+1);
