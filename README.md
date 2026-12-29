@@ -6,6 +6,10 @@
 
 hemofiles is a web file manager for the disks of one Linux machine. Browse, search, upload, download, copy, move and delete from a computer or phone. It is a single program written in [Blood](https://github.com/anomalyco/blood), with a small web page and no database server.
 
+[Hemo Suite](https://github.com/bontempa/hemo-suite) · [Hemodock](https://github.com/bontempa/hemodock) · [Hemofiles](https://github.com/bontempa/hemofiles) · [HemoGate](https://github.com/bontempa/hemogate) · [Hemoscout](https://github.com/bontempa/hemoscout) · [Hemovane](https://github.com/bontempa/hemovane)
+
+[Try it with sample files](#try-it) · [Disk and access requirements](#before-you-use-it)
+
 ![The file list with folder sizes and disk usage](docs/overview.png)
 
 (Example files.)
