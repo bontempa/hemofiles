@@ -486,6 +486,17 @@ for(const b of document.querySelectorAll('[data-sort]')) b.onclick=()=>{
 $('#all').onchange=()=>{
   selected.clear(); if($('#all').checked) entries.forEach(e=>selected.add(e.path)); render();
 };
+$('#invert').onclick=()=>{
+  selected.clear();
+  for(const tr of $('tbody').rows) {
+    const check=tr.cells[0].querySelector('input');
+    check.checked=!check.checked;
+    if(check.checked) selected.add(tr.dataset.path);
+    tr.classList.toggle('selected',check.checked);
+  }
+  updateSelection();
+  if(!selected.size) $('#all').focus();
+};
 $('#clear').onclick=()=>{ selected.clear(); render(); $('#all').focus(); };
 $('#refresh').onclick=()=>load();
 $('#search').onsubmit=event=>{
