@@ -58,6 +58,7 @@ priv fn browse_cached(store: Store, path: str, query: str, ranked: bool, mut ix:
     let pending = ix.cursor < ix.dirs.len() && !ix.full
     let truncated = ix.broken || ix.gaps || ix.dirty || ix.cursor < ix.dirs.len()
     let hits = if ranked { rank_names(ix,needle,mut truncated) } else { [] }
+    let limited = false
     let count = if ranked { hits.len() } else { ix.rows.len() }
     for i in 0..count {
         let row = ix.rows[if ranked { hits[i].index } else { i }]
@@ -66,13 +67,13 @@ priv fn browse_cached(store: Store, path: str, query: str, ranked: bool, mut ix:
         } else if !ranked && !row.folded.contains(needle) { continue }
         let p = "${ix.dirs[row.parent].path}/${row.name}"
         if !needle.is_empty() && excluded(p) { continue }
-        if entries.len() == 1000 { truncated = true; break }
         // Treat the index as candidates, not permissions or live metadata.
         let child = lookup(store,p,0)
         if child < 0 { ix.dirty = true; truncated = true; continue }
         defer Linux.close(child)
         let info = [0i64; 8]
         if !inspect(store,child,mut info) { ix.dirty = true; truncated = true; continue }
+        if entries.len() == 1000 { limited = true; break }
         let dir = info[0] == 2
         let sum = Sum { bytes: info[1].to_u64(), partial: false }
         if info[5] != row.dev || info[6] != row.ino || dir != (row.folder != 0) {
@@ -91,7 +92,7 @@ priv fn browse_cached(store: Store, path: str, query: str, ranked: bool, mut ix:
     }
     let omitted = ix.omitted
     if ix.full || (ix.cursor == ix.dirs.len() && (ix.ifd < 0 || ix.broken)) { clear_index(mut ix) }
-    json("{\"writable\":${m[7] != 0},\"entries\":${std.json.encode(entries)},\"truncated\":$truncated,\"pending\":$pending,\"omitted\":$omitted}")
+    json("{\"writable\":${m[7] != 0},\"entries\":${std.json.encode(entries)},\"truncated\":${truncated || limited},\"limited\":$limited,\"incomplete\":$truncated,\"pending\":$pending,\"omitted\":$omitted}")
 }
 test "an incomplete size says so" {
     let row = Entry { name: "d", path: "HDD-Storage/d", dir: true, size: 7, partial: true, modified: 0, writable: false }

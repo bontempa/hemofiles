@@ -22,6 +22,12 @@ ATTACK = '''# Guide
 ![hidden](https://example.invalid/pixel) [safe](https://example.invalid/)
 
 **Bold** and `inline`
+
+[Jump to notes](#field-notes) [Missing](#path=SSD-Storage) [Jump to café](#caf%C3%A9)
+
+''' + 'Spacer paragraph.\n\n' * 40 + '''## Field Notes
+
+## Café
 '''
 
 

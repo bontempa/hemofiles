@@ -52,12 +52,12 @@ priv struct FolderIndex {
     measured: Vec<Measured> = []
 }
 
-// Two devices looking at different folders must not restart each other's scan.
-priv fn index_for(path: str, mut all: Vec<FolderIndex>) -> u64 needs { Linux, std.sys.Clock, std.sys.Fs } {
+// Interleaved folders and search modes must not restart each other's scan.
+priv fn index_for(path: str, ranked: bool, mut all: Vec<FolderIndex>) -> u64 needs { Linux, std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.now()
     let pick: u64 = 0
     let found = for i in 0..all.len() {
-        if !all[i].dirs.is_empty() && all[i].dirs[0].path == path { pick = i; break true }
+        if !all[i].dirs.is_empty() && all[i].dirs[0].path == path && all[i].ranked == ranked { pick = i; break true }
         if all[i].used < all[pick].used { pick = i }
     } else { false }
     if !found {

@@ -149,23 +149,23 @@ function nav(mount, items) {
     const focused = document.activeElement;
     const shown = items.filter(x => !hidden.has(x.id)), bar = shown.filter(x => !x.more);
     const fits = shown.length <= 5 && bar.length === shown.length;
+    const wraps = phone.matches && !fits;
     // More stands for the views it hides at this width: their alerts, and the open one.
-    const within = shown.filter(x => x.more || phone.matches && !fits && bar.indexOf(x) >= 4);
-    let replacement, overflowedFocus = false;
+    const within = shown.filter(x => x.more || wraps && bar.indexOf(x) >= 4);
+    let replacement;
+    // Toggle visibility here rather than in CSS so layout can capture focus before hiding it.
     for (const x of items) {
       const nodes = links.get(x.id), overflow = within.includes(x);
       const low = nodes.at(-1), top = x.more ? null : nodes[0];
       low.hidden = !overflow;
       if (top) {
-        top.hidden = hidden.has(x.id);
-        top.classList.toggle('hc-wide', overflow);
-        if (focused === top) overflowedFocus = overflow;
-        if (focused === low && !overflow && !top.hidden) replacement = top;
+        top.hidden = hidden.has(x.id) || overflow;
+        if (focused === low && !top.hidden) replacement = top;
       }
     }
     more.hidden = within.length === 0;
     if (more.hidden) close();
-    if (mount.contains(focused) && (focused.hidden || overflowedFocus)) {
+    if (mount.contains(focused) && focused.hidden) {
       // A resize or show() can remove the focused control. Prefer the same
       // destination, then More, then the active or first remaining bar link.
       (replacement || (!more.hidden ? more : mount.querySelector(':scope > a[aria-current]:not([hidden])') ||

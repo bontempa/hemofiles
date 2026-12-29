@@ -104,6 +104,11 @@ priv fn verify_tree(t: Transfer, src: i32, dst: i32) -> bool needs { Linux, std.
     true
 }
 
+// Publication is the point of no automatic retry, even when the source was not moved.
+priv fn transfer_recovery(status: u64, msg: str) -> Reply {
+    Reply { status, body: "{\"error\":${std.json.encode(msg)},\"checkPaths\":true}" }
+}
+
 priv fn transfer(store: Store, path: str, to: str, fd: i32, child: i32, dest: i32, moving: bool, socket: i32)
     -> Reply needs { Linux, std.sys.Clock, std.sys.Random } {
     let a = path.rsplit_once("/") ?? return problem(400,"Missing source")
@@ -141,23 +146,23 @@ priv fn transfer(store: Store, path: str, to: str, fd: i32, child: i32, dest: i3
     if dir {
         if Linux.current(dest,stage,out,0) == 0 || Linux.rename(dest,stage,dest,b.after) != 0 { return problem(409,"Not published; inspect $stage") }
     } else if Linux.link(out,dest,b.after) != 0 { return problem(409,"Destination changed") }
-    if Linux.sync(dest) != 0 || Linux.current(dest,b.after,out,0) == 0 { return problem(507,"Publication uncertain; source retained. Check both paths.") }
+    if Linux.sync(dest) != 0 || Linux.current(dest,b.after,out,0) == 0 { return transfer_recovery(507,"Publication uncertain; source retained.") }
     if !moving { return ok() }
     // Publication is durable first. Keep exactly the original inode under a
     // unique, visible recovery directory. Never replay or recursively unlink.
     if !active(t) || !online(store) || !still(store,a.before,fd) || !still(store,b.before,dest) ||
        !matches(child,meta) || Linux.current(fd,a.after,child,0) == 0 || Linux.mkdir(fd,recovery) != 0 {
-        return problem(409,"Copy published; original not moved. Inspect both paths.")
+        return transfer_recovery(409,"Copy published; original not moved.")
     }
     let hold = Linux.open(fd,recovery,1,0)
-    if hold < 0 { return problem(409,"Copy published; original not moved") }
+    if hold < 0 { return transfer_recovery(409,"Copy published; original not moved.") }
     defer Linux.close(hold)
     if Linux.sync(fd) != 0 || Linux.current(fd,recovery,hold,0) == 0 || Linux.current(fd,a.after,child,0) == 0 ||
        Linux.current(dest,b.after,out,0) == 0 || !active(t) || Linux.rename(fd,a.after,hold,a.after) != 0 {
-        return problem(409,"Copy published; original not moved. Check $recovery.")
+        return transfer_recovery(409,"Copy published; original not moved. Inspect $recovery before changing it.")
     }
     if Linux.sync(hold) != 0 || Linux.sync(fd) != 0 || Linux.current(hold,a.after,child,0) == 0 {
-        return problem(507,"Check both paths and recovery $original before continuing")
+        return transfer_recovery(507,"Source relocation uncertain. Inspect recovery path $original before continuing.")
     }
     json("{\"ok\":true,\"recovery\":${std.json.encode(original)}}")
 }

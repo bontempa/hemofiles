@@ -107,6 +107,13 @@ jobs:
           for suite in grep media view; do
             /usr/bin/python3 -B "tests/$suite.py" "${args[@]}"
           done
+      - name: Verify packaged service command in a private mount namespace
+        if: matrix.arch == 'amd64'
+        run: |
+          cd "$APP"
+          # Ubuntu runners may restrict unprivileged user namespaces. Only the fixture sets
+          # up mounts; it runs the app with an empty capability set and no new privileges.
+          sudo -n /usr/bin/python3 -B tests/proxy.py --execstart-only
       - name: Build the runtime image from the tested package
         shell: bash
         env:

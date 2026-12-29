@@ -19,7 +19,9 @@ const dates = new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'s
 const numbers = new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
 const collator = new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
 let fuzzy=false, ranked=false, inside=false, regex=false, controller;
-let path='', query='', entries=[], sort='name', direction=1, request=0, busy=false, truncated=false, pending=false, omitted=0;
+let path='', query='', entries=[], sort='name', direction=1, request=0, busy=false, truncated=false, limited=false, pending=false, omitted=0;
+const renameDrafts=new Map();
+let discardRename, transferRequest;
 const parent = p => p.slice(0,p.lastIndexOf('/'));
 const url = (p,q='',match=false,text=false,pattern=false) => '#'+new URLSearchParams({path:p,...(q ? {q} : {}),...(q && text ? {mode:'text',...(pattern ? {regex:1} : {})} : q && match ? {fuzzy:1} : {})});
 function size(n) {
@@ -45,9 +47,15 @@ function kind(entry) {
   if (/^(txt|md|docx?|pdf|csv|json|log)$/.test(ext)) return 'document';
   return 'file';
 }
-function notice(text='') {
-  $('#notice').hidden=!text;
-  $('#notice').textContent=text;
+function notice(text='', folders=[]) {
+  const box=$('#notice');
+  box.hidden=!text;
+  box.textContent=text;
+  for(const folder of folders) {
+    const link=el('a',folder);
+    link.href=url(folder);
+    box.append(' · ',link);
+  }
 }
 function signIn(message='') {
   request++; controller?.abort();
@@ -60,7 +68,10 @@ function signIn(message='') {
   fuzzy=ranked=inside=regex=false; searchMode(false,false,false);
   for (const node of document.querySelectorAll('tbody,#volumes,#crumbs,#detail,#matches,#summary,#stats,#notice,#state')) node.replaceChildren();
   $('#username').value=$('#password').value=$('#token').value='';
-  field.value='';
+  field.value=''; renameDrafts.clear();
+}
+class RequestError extends Error {
+  constructor(message,checkPaths=false) { super(message); this.checkPaths=checkPaths; }
 }
 async function api(route,data,signal) {
   const raw=data instanceof File;
@@ -71,11 +82,11 @@ async function api(route,data,signal) {
   });
   if (response.status===401 && route!=='login') {
     signIn(route==='volumes' && !path ? '' : 'Your session expired. Sign in again.');
-    throw new Error('Sign in again.');
+    throw new RequestError('Sign in again.');
   }
   if(response.ok && route==='archive') return response.blob();
   const payload=response.status===204 ? {} : await response.json();
-  if (!response.ok) throw new Error(payload.error || `Request failed (${response.status}).`);
+  if (!response.ok) throw new RequestError(payload.error || `Request failed (${response.status}).`,payload.checkPaths===true || response.status===502 || response.status===504);
   return payload;
 }
 // The server accepts only its numeric Host. This selects the form, never the auth policy.
@@ -148,7 +159,7 @@ function listing() {
 }
 const fetchEntries=()=>api(listing(),null,controller.signal);
 function accept(data) {
-  entries=data.entries; truncated=data.truncated; pending=!!data.pending; omitted=data.omitted||0;
+  entries=data.entries; limited=!!data.limited; truncated=data.incomplete??data.truncated; pending=!!data.pending; omitted=data.omitted||0;
 }
 // The server counts in short slices so it stays responsive. Ask until it is done.
 async function follow(id) {
@@ -177,7 +188,7 @@ async function follow(id) {
     }
   }
 }
-async function load(message='') {
+async function load(message='', folders=[]) {
   if(busy) return;
   controller?.abort(); controller=new AbortController();
   const id=++request;
@@ -195,7 +206,7 @@ async function load(message='') {
   for(const button of document.querySelectorAll('[data-sort]')) button.disabled=true;
   $('#mkdir').disabled=$('#upload').disabled=$('#all').disabled=true;
   $('#stats').hidden=$('#actions').hidden=$('#context').hidden=true;
-  entries=[]; $('tbody').replaceChildren(); state(text?'Searching inside files…':q?'Searching…':'Loading files…'); notice(message);
+  entries=[]; $('tbody').replaceChildren(); state(text?'Searching inside files…':q?'Searching…':'Loading files…'); notice(message,folders);
   try {
     const result=await api('volumes',null,controller.signal);
     if(id!==request) return;
@@ -309,11 +320,14 @@ function markdown(html) {
     for(const node of source.childNodes) {
       if(node.nodeType===Node.TEXT_NODE) parent.append(document.createTextNode(node.textContent));
       else if(allowed.has(node.localName)) {
-        const child=el(node.localName);
-        const href=node.getAttribute('href');
-        if(node.localName==='a' && href && /^(https?:\/\/|mailto:|#)/i.test(href)) {
-          child.href=href; child.rel='noopener noreferrer';
-          if(!href.startsWith('#')) child.target='_blank';
+        const href=node.localName==='a' ? node.getAttribute('href') : null;
+        const local=href?.startsWith('#');
+        const child=el(local ? 'button' : node.localName);
+        if(local) {
+          child.type='button'; child.className='section-jump';
+          child.dataset.fragment=href.slice(1);
+        } else if(href && /^(https?:\/\/|mailto:)/i.test(href)) {
+          child.href=href; child.rel='noopener noreferrer'; child.target='_blank';
         }
         if(depth<64) copy(child,node,depth+1); else child.textContent=node.textContent;
         parent.append(child);
@@ -321,6 +335,26 @@ function markdown(html) {
     }
   }
   copy(article,new DOMParser().parseFromString(html,'text/html').body,0);
+  // Preview fragments are not application routes. Only target headings in this article.
+  const headings=new Map();
+  for(const heading of article.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
+    const base=heading.textContent.trim().toLowerCase().replace(/[^\p{L}\p{N}\p{M}\s_-]/gu,'').replace(/\s/g,'-');
+    let slug=base;
+    for(let n=1;headings.has(slug);n++) slug=`${base}-${n}`;
+    heading.tabIndex=-1;
+    headings.set(slug,heading);
+  }
+  for(const link of article.querySelectorAll('.section-jump')) {
+    const raw=link.dataset.fragment;
+    let fragment=raw;
+    try { fragment=decodeURIComponent(raw); } catch { /* malformed fragments are inert */ }
+    const heading=headings.get(fragment);
+    if(!heading) { link.replaceWith(...link.childNodes); continue; }
+    link.onclick=()=>{
+      heading.focus({preventScroll:true});
+      heading.scrollIntoView({block:'start'});
+    };
+  }
   viewBody.append(article);
 }
 function showResult(route,result,file,id) {
@@ -477,8 +511,15 @@ function footer() {
   state(entries.length ? '' : pending ? (query ? 'Searching…' : 'Loading files…') : inside ? 'No matching text.' : query ? 'No matching names. Try another search.' : hidden ? `Nothing to show here. ${hidden}.` : 'This folder is empty.');
   const folders=entries.filter(e=>e.dir).length, files=entries.length-folders;
   $('#stats').hidden=false;
+  const details=[];
+  if(limited) details.push('Showing up to 1,000 items. Sorting applies only to the displayed items. Narrow your search or open a smaller folder.');
+  if(pending) details.push(query ? 'Searching…' : 'Counting folder sizes…');
+  else if(inside && truncated) details.push('Search limit reached. Try a smaller folder.');
+  else if(query && truncated) details.push('Some folders were skipped or changed');
+  else if(hidden) details.push(hidden);
+  else if(truncated) details.push('Some items could not be read');
   $('#stats').replaceChildren(el('span',`${folders} folder${folders===1?'':'s'} · ${files} file${files===1?'':'s'}`),
-    el('span',pending ? (query ? 'Searching…' : 'Counting folder sizes…') : inside && truncated ? 'Search limit reached. Try a smaller folder.' : query && truncated ? 'Some folders were skipped or changed' : hidden || (truncated ? 'Some items could not be read' : 'Hidden files included')));
+    el('span',details.join(' ') || 'Hidden files included'));
 }
 for(const b of document.querySelectorAll('[data-sort]')) b.onclick=()=>{
   direction=!ranked && sort===b.dataset.sort ? -direction : 1; ranked=false; sort=b.dataset.sort; render();
@@ -520,6 +561,7 @@ document.addEventListener('keydown',event=>{
 
 const verbs={mkdir:'New folder',rename:'Rename',move:'Move',copy:'Copy',delete:'Delete',upload:'Upload'};
 function promptAction(op,files=[]) {
+  if(busy) return;
   const targets=op==='upload' ? files : entries.filter(e=>selected.has(e.path));
   const destination=op==='copy' || op==='move';
   const remove=op==='delete';
@@ -531,7 +573,13 @@ function promptAction(op,files=[]) {
   $('#detail').textContent=op==='mkdir' ? path : op==='upload' ? `To ${path}\n`+files.map(f=>f.name).join('\n') : targets.map(t=>t.path).join('\n');
   $('#field').hidden=!editing; field.required=editing;
   $('#field span').textContent=destination ? 'Destination folder (include the volume)' : 'Name';
-  field.value=destination ? path : op==='rename' ? targets[0].name : '';
+  const rename=op==='rename' ? targets[0] : null;
+  discardRename=rename ? ()=>renameDrafts.delete(rename.path) : null;
+  field.value=destination ? path : rename ? renameDrafts.get(rename.path)??rename.name : '';
+  field.oninput=rename ? ()=>{
+    if(field.value===rename.name) discardRename();
+    else renameDrafts.set(rename.path,field.value);
+  } : null;
   $('#hint').textContent=remove ? 'Only files and empty folders can be deleted. This is permanent. There is no trash or undo.' : destination ? 'Example: HDD-Storage/Archive. Existing items won’t be replaced.' : 'Existing items won’t be replaced.';
   if(op==='move') $('#hint').textContent+=' Across drives, the original stays in a .hf-recovery-… folder beside its old path until manually cleared.';
   $('#error').textContent=''; progress.hidden=true;
@@ -549,35 +597,64 @@ function promptAction(op,files=[]) {
       field.focus(); return;
     }
     const tasks=op==='mkdir' ? [{name:value}] : targets;
-    busy=button.disabled=cancel.disabled=field.disabled=true;
+    const cancellable=destination || op==='upload';
+    const transfer=cancellable ? new AbortController() : null;
+    const from=path, signal=transfer?.signal;
+    transferRequest=transfer;
+    busy=button.disabled=field.disabled=true;
+    cancel.disabled=!cancellable;
+    if(cancellable) cancel.textContent='Stop transfer';
     progress.hidden=false; progress.max=tasks.length; progress.removeAttribute('value');
     $('#error').textContent='';
-    let done=0, failure='';
+    let done=0, failure='', checkPaths=false, affected=[];
     const recovery=[];
     try {
       for(const item of tasks) {
+        if(signal?.aborted) break;
+        affected=destination ? [parent(item.path),value] : [from];
         button.textContent=`Working… ${done+1} / ${tasks.length}`;
-        if(op==='upload') await api('upload?path='+encodeURIComponent(path+'/'+item.name),item);
+        if(op==='upload') await api('upload?path='+encodeURIComponent(from+'/'+item.name),item,signal);
         else if(op==='mkdir') await api(op,{path:path+'/'+value});
         else if(remove) await api(op,{path:item.path,confirm:true});
         else if(op==='rename') await api('move',{path:item.path,to:parent(item.path)+'/'+value});
         else {
-          const result=await api(op,{path:item.path,to:value+'/'+item.name});
+          const result=await api(op,{path:item.path,to:value+'/'+item.name},signal);
           if(result.recovery) recovery.push(result.recovery);
         }
         progress.value=++done;
       }
-    } catch(error) { failure=`${tasks[done].name}: ${error.message}`; }
-    finally {
+    } catch(error) {
+      failure=`${tasks[done].name}: ${error.message}`;
+      checkPaths=error.checkPaths===true || (cancellable && !(error instanceof RequestError));
+    } finally {
+      transferRequest=null;
       busy=button.disabled=cancel.disabled=field.disabled=false;
-      progress.hidden=true; button.textContent=action;
+      progress.hidden=true; button.textContent=action; cancel.textContent='Cancel';
     }
     if(!dialog.open) return;
-    if(failure && !done && new URLSearchParams(location.hash.slice(1)).get('path')===path) { $('#error').textContent=failure; return; }
-    dialog.close(); selected.clear();
-    const summary=failure ? `${done} of ${tasks.length} completed. Stopped at ${failure}` : `${verbs[op]} complete.`;
-    if(!failure && !recovery.length) Hemo.toast(summary);
-    await load(recovery.length ? summary+' Originals retained: '+recovery.join('; ') : failure ? summary : '');
+    const stopped=signal?.aborted;
+    if(failure && !done && !checkPaths && !stopped && new URLSearchParams(location.hash.slice(1)).get('path')===path) {
+      $('#error').textContent=failure; return;
+    }
+    if(!failure) discardRename?.();
+    dialog.close(); selected.clear(); updateSelection();
+    let summary=stopped ? `Stop requested. ${done} of ${tasks.length} confirmed complete.` : failure ? `${done} of ${tasks.length} completed. Stopped at ${failure}` : `${verbs[op]} complete.`;
+    if(recovery.length) summary+=' Originals retained: '+recovery.join('; ');
+    if(checkPaths || stopped) {
+      const folders=[...new Set(affected)];
+      if(recovery.length) summary+=' ·';
+      summary+=op==='upload' ? ' Inspect the destination before retrying.' : ' Inspect the source and destination before retrying.';
+      summary+=' The last transfer may have changed files.';
+      // Refresh both folders, including one not shown in the current tab. Do not replay the write.
+      busy=true;
+      const refreshed=await Promise.allSettled(folders.map(folder=>api('list?'+new URLSearchParams({path:folder}))));
+      busy=false;
+      if(refreshed.some(result=>result.status==='rejected')) summary+=' A folder could not be refreshed.';
+      await load(summary,folders);
+    } else {
+      if(!failure && !recovery.length) Hemo.toast(summary);
+      await load(recovery.length || failure ? summary : '');
+    }
   };
 }
 for(const op of ['mkdir','copy','move','rename','delete']) $('#'+op).onclick=()=>promptAction(op);
@@ -586,7 +663,17 @@ $('#picker').onchange=event=>{
   const files=Array.from(event.target.files); event.target.value='';
   if(files.length) promptAction('upload',files);
 };
-$('#cancel').onclick=()=>dialog.close();
-dialog.oncancel=event=>{ if(busy) event.preventDefault(); };
-window.addEventListener('beforeunload',event=>{ if(busy) {event.preventDefault(); event.returnValue=true;} });
+$('#cancel').onclick=()=>{
+  if(busy) {
+    if(transferRequest) {
+      $('#cancel').disabled=true;
+      transferRequest.abort();
+    }
+  } else { discardRename?.(); dialog.close(); }
+};
+dialog.oncancel=event=>{
+  event.preventDefault();
+  $('#cancel').click();
+};
+window.addEventListener('beforeunload',event=>{ if(busy || renameDrafts.size) {event.preventDefault(); event.returnValue=true;} });
 load();

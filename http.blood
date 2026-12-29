@@ -217,13 +217,13 @@ priv fn dispatch(store: Store, token: str, mut session: Session, r: Request, dat
         "/healthz" => json("{\"status\":\"ok\"}"),
         "/api/volumes" => capacity(store,session.open),
         "/api/list" => {
-            let at = index_for(r.path,mut session.indexes)
+            let at = index_for(r.path,false,mut session.indexes)
             browse_cached(store,r.path,"",false,mut session.indexes[at])
         },
         "/api/grep" => grep(store,r,client.borrow().raw_fd()),
         "/api/search" => {
             if r.query.trim() == "" || r.query.len() > 255 { return problem(400,"Enter a search term") }
-            let at = index_for(r.path,mut session.indexes)
+            let at = index_for(r.path,r.ranked,mut session.indexes)
             browse_cached(store,r.path,r.query,r.ranked,mut session.indexes[at])
         },
         "/api/view" => view_file(store,r.path),

@@ -36,7 +36,7 @@ priv fn create(store: Store, dest: str, client: std.os.Fd, prefix: [u8], length:
     if !online(store) || !still(store,parts.before,parent) { return problem(409,"Destination changed") }
     if Linux.disconnected(client.borrow().raw_fd()) != 0 { return problem(400,"Transfer cancelled") }
     if Linux.link(tmp,parent,parts.after) != 0 { return problem(409,"Destination exists or unavailable") }
-    if Linux.sync(parent) != 0 { return problem(507,"Published; durability uncertain") }
+    if Linux.sync(parent) != 0 { return transfer_recovery(507,"Published; durability uncertain.") }
     ok()
 }
 

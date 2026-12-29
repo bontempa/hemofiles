@@ -3,7 +3,7 @@
 'use strict';
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright-core');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const { once } = require('node:events');
 const fs = require('node:fs');
@@ -298,6 +298,113 @@ async function responsive(browser, origin, token, disk, theme) {
   } finally { await context.close(); }
 }
 
+async function regressions(browser, origin, token, root, pid) {
+  const context=await browser.newContext();
+  const page=await context.newPage();
+  page.setDefaultTimeout(6000);
+  const writes=[], reads=[], errors=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  page.on('request',req=>{
+    const url=new URL(req.url());
+    if(req.method()==='POST' && ['/api/copy','/api/move'].includes(url.pathname)) writes.push(req.postDataJSON());
+    if(url.pathname==='/api/list') reads.push(url.searchParams.get('path'));
+  });
+  const source='HDD-Storage/Regression', destination='SSD-Storage/Regression';
+  const src=join(root,source), dest=join(root,destination);
+  const row=name=>page.locator(`tbody tr:has(bdi:text-is("${name}"))`);
+  const select=name=>row(name).locator('label').click();
+  const dialog=page.locator('#edit');
+  const notice=page.locator('#notice');
+  const field=page.locator('#field input');
+  function workersRunning() {
+    const children=fs.readFileSync(`/proc/${pid}/task/${pid}/children`,'utf8').trim().split(/\s+/).filter(Boolean);
+    return children.some(worker=>{
+      try { return !/^[ZX] /.test(fs.readFileSync(`/proc/${worker}/stat`,'utf8').split(') ').at(-1)); }
+      catch(error) { if(error.code==='ENOENT') return false; throw error; }
+    });
+  }
+  async function until(predicate,label) {
+    for(let i=0;i<200;i++) {
+      if(predicate()) return;
+      await delay(10);
+    }
+    assert.fail(label);
+  }
+  try {
+    fs.mkdirSync(src); fs.mkdirSync(dest);
+    for(const name of ['a','b']) {
+      fs.mkdirSync(join(src,name)); fs.writeFileSync(join(src,name,'marker'),name);
+    }
+    await page.goto(origin);
+    await page.fill('#token',token); await page.click('#login button');
+    await row('Regression').locator('a.name').click(); await row('a').waitFor();
+    await select('a'); await page.click('#rename'); await field.fill('unsent draft');
+    await page.goBack(); await row('Regression').waitFor();
+    assert(!(await dialog.isVisible()));
+    await page.goForward(); await row('a').waitFor();
+    await select('a'); await page.click('#rename');
+    assert.equal(await field.inputValue(),'unsent draft');
+    await page.click('#cancel'); await page.click('#rename');
+    assert.equal(await field.inputValue(),'a');
+    await page.keyboard.press('Escape');
+    assert.equal(writes.length,0);
+    await select('b');
+    for(const stop of ['button','Escape']) {
+      const folder=stop==='button'?'click':'escape', path=destination+'/'+folder;
+      const disk=join(root,path);
+      fs.mkdirSync(disk); fs.writeFileSync(join(disk,'.fixture-pause-stage'),'');
+      const before=writes.length;
+      await page.click('#copy'); await field.fill(path); await page.click('#accept');
+      await until(()=>fs.readdirSync(disk).some(name=>name.startsWith('.hf-stage-')),'copy did not enter private staging');
+      assert.equal(await page.locator('#cancel').textContent(),'Stop transfer');
+      if(stop==='button') await page.click('#cancel'); else await page.keyboard.press('Escape');
+      await notice.getByText(/Stop requested. 0 of 2 confirmed complete/).waitFor();
+      fs.writeFileSync(join(disk,'.fixture-release-stage'),'');
+      await until(()=>!workersRunning(),'copy worker did not settle');
+      assert.equal(writes.length,before+1);
+      assert.equal(writes.at(-1).path,source+'/a');
+      assert(!fs.existsSync(join(disk,'a')) && !fs.existsSync(join(disk,'b')));
+      assert.equal(fs.readFileSync(join(src,'a','marker'),'utf8'),'a');
+      assert.equal(fs.readFileSync(join(src,'b','marker'),'utf8'),'b');
+      await row('a').waitFor(); await select('a'); await select('b');
+    }
+    console.log('PASSED: rename draft and both staging cancellation controls');
+    fs.writeFileSync(join(src,'.fixture-deny-recovery'),'');
+    const before=writes.length, readCount=reads.length;
+    await page.click('#move'); await field.fill(destination);
+    const response=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/move');
+    await page.click('#accept');
+    const partial=await response;
+    assert.equal(partial.status(),409);
+    assert.equal((await partial.json()).checkPaths,true);
+    await notice.getByText(/Copy published; original not moved/).waitFor();
+    await row('a').waitFor();
+    assert(!(await dialog.isVisible()));
+    assert(await page.locator('#move').isHidden());
+    assert.equal(writes.length,before+1);
+    assert(reads.slice(readCount).includes(source) && reads.slice(readCount).includes(destination));
+    assert.equal(await notice.getByRole('link').count(),2);
+    for(const side of [src,dest]) assert.equal(fs.readFileSync(join(side,'a','marker'),'utf8'),'a');
+    assert(!fs.existsSync(join(dest,'b')));
+    await notice.getByRole('link',{name:destination,exact:true}).click(); await row('a').waitFor();
+
+    const cap=join(root,'eMMC-Storage','Cap'); fs.mkdirSync(cap);
+    for(let i=0;i<1001;i++) fs.writeFileSync(join(cap,`match-${i}`),'');
+    await page.click('#volumes a:has-text("eMMC-Storage")');
+    await row('Cap').locator('a.name').click();
+    await page.fill('#query','match'); await page.click('#search button');
+    const capMessage=page.locator('#stats').getByText(/Showing up to 1,000 items. Sorting applies only/);
+    await capMessage.waitFor();
+    assert.equal(await page.locator('tbody tr').count(),1000);
+    assert(!(await page.locator('#stats').textContent()).includes('skipped'));
+    const paths=await page.locator('tbody tr').evaluateAll(nodes=>nodes.map(node=>node.dataset.path));
+    await page.click('[data-sort=name]'); await capMessage.waitFor();
+    assert.deepEqual((await page.locator('tbody tr').evaluateAll(nodes=>nodes.map(node=>node.dataset.path))).sort(), paths.sort());
+    assert.deepEqual(errors,[]);
+    console.log('Findings: rename draft, both staging cancels, partial move reconciliation, and sorted subset passed');
+  } finally { await context.close(); }
+}
+
 async function main() {
   const socket = net.createServer();
   socket.listen(0, host);
@@ -323,9 +430,11 @@ async function main() {
       fs.truncateSync(join(disk, name), bytes);
     }
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM, args:['--force-renderer-accessibility=complete'] });
+    const faultLib=join(temp,'transfer_faults.so');
+    execFileSync('cc',['-Wall','-Wextra','-Werror','-shared','-fPIC','-o',faultLib,'tests/transfer_faults.c','-ldl'],{cwd});
     await new Promise(resolve => socket.close(resolve));
     child = spawn('./hemofiles', ['--root', root, '--token-file', key, '--port', port, '--persist'],
-      { cwd, stdio: ['ignore', 'ignore', 'inherit'] });
+      { cwd, env:{...process.env,LD_PRELOAD:faultLib}, stdio: ['ignore', 'ignore', 'inherit'] });
     await once(child, 'spawn');
     for (let n = 0; n < 40; ++n) {
       assert.equal(child.exitCode, null, 'server stopped');
@@ -334,8 +443,11 @@ async function main() {
       assert(n < 39, 'server not ready');
       await delay(50);
     }
-    for (const theme of ['dark','light']) await responsive(browser, origin, token, disk, theme);
-    for (const width of [1366, 390]) await workflow(browser, origin, token, root, width);
+    if(!process.argv.includes('--findings')) {
+      for (const theme of ['dark','light']) await responsive(browser, origin, token, disk, theme);
+      for (const width of [1366, 390]) await workflow(browser, origin, token, root, width);
+    }
+    await regressions(browser, origin, token, root, child.pid);
   } finally {
     if (socket.listening) socket.close();
     if (child?.pid && child.exitCode === null && !child.signalCode) {

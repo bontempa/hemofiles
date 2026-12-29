@@ -5,6 +5,7 @@ import shutil
 import threading
 import time
 import unittest
+from urllib.parse import urlencode
 
 import test_acceptance as harness
 
@@ -175,19 +176,45 @@ class Index(unittest.TestCase):
                 break
         self.assertEqual(done, {'left': (6, False), 'right': (6, False)})
 
+    def test_search_modes_keep_independent_progress(self):
+        path = 'eMMC-Storage/modes'
+        root = self.root / path
+        root.mkdir()
+        self.addCleanup(shutil.rmtree, root)
+        for i in range(21000):
+            (root / f'{i}.txt').touch()
+        for name in ('needle', 'n-e-e-d-l-e'):
+            (root / name).touch()
+        done = {}
+        for _ in range(20):
+            for fuzzy in (False, True):  # same session as two tabs, same path
+                params = {'path': path, 'q': 'needle', **({'fuzzy': 1} if fuzzy else {})}
+                data = json.loads(self.call('search?' + urlencode(params))[1])
+                if not data['pending']:
+                    self.assertFalse(data['truncated'])
+                    done[fuzzy] = {e['name'] for e in data['entries']}
+            if len(done) == 2:
+                break
+        self.assertEqual(done, {False: {'needle'}, True: {'needle', 'n-e-e-d-l-e'}})
+
     def test_row_cap(self):
         path = 'eMMC-Storage/cap'
         root = self.root / path
         root.mkdir()
         self.addCleanup(shutil.rmtree, root)
         for i in range(1000):
-            (root / str(i)).touch()
-        self.assertEqual(len(self.entries(path)), 1000)
-        (root / 'extra').touch()
-        partial, rows = self.result(path)
-        self.assertTrue(partial)
-        self.assertEqual(len(rows), 1000)
-        self.assertEqual(set(self.entries(path, 'extra')), {path + '/extra'})
+            (root / f'match-{i}').touch()
+        data, _ = self.listing(path)
+        self.assertEqual((len(data['entries']), data['limited'], data['incomplete']), (1000, False, False))
+        (root / 'match-extra').touch()
+        for route, params in [('list', {}), ('search', {'q': 'match'}), ('search', {'q': 'mtch', 'fuzzy': 1})]:
+            data = json.loads(self.call(route + '?' + urlencode({'path': path, **params}))[1])
+            self.assertTrue(data['truncated'])  # backward-compatible aggregate
+            self.assertTrue(data['limited'])
+            self.assertFalse(data['incomplete'])
+            self.assertFalse(data['pending'])
+            self.assertEqual(len(data['entries']), 1000)
+        self.assertEqual(set(self.entries(path, 'extra')), {path + '/match-extra'})
 
     def test_scale(self):
         path = 'HDD-Storage/scale'

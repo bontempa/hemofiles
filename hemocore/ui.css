@@ -69,7 +69,6 @@ button.hc-tool:hover:enabled{color:var(--text)}
 .hc-menu a{padding:11px 12px;border-radius:9px}
 .hc-menu a:is(:hover,[aria-current]){background:var(--raised);color:var(--text)}
 .hc-menu .hc-icon{color:var(--blue)}
-.hc-phone{display:none!important}
 
 /* Connection state and other labelled dots */
 .hc-dot{white-space:nowrap}
@@ -130,8 +129,6 @@ button.hc-tool:hover:enabled{color:var(--text)}
 .hc-nav>:is(a,button)>.hc-alert{position:absolute;top:4px;left:calc(50% + 4px);min-width:16px;padding:0 4px;font-size:10px;line-height:16px}
 .hc-nav>[aria-current]{color:var(--blue)}
 .hc-nav>[aria-current]:after{inset:-1px 18% auto}
-.hc-nav>.hc-wide{display:none}
-.hc-phone:not([hidden]){display:flex!important}
 .hc-menu{position:fixed;inset:auto var(--edge) calc(var(--nav) + var(--bottom) + 8px);grid-template-columns:1fr 1fr}
 }
 @media(prefers-reduced-motion:reduce){*,:before,:after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
