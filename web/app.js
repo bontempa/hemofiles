@@ -5,7 +5,7 @@ Object.assign(Hemo.shapes, {
   document:'M5 2h9l5 5v15H5ZM9 12h6m-6 4h5',
   image:'M3 3h18v18H3ZM3 16l5-5 5 5 3-3 5 5M15 8h1', video:'M2 5h14v14H2ZM16 10l6-4v12l-6-4',
   audio:'M9 17V5l11-2v13M9 17a3.5 3 0 1 1-7 0 3.5 3 0 1 1 7 0M20 16a3.5 3 0 1 1-7 0 3.5 3 0 1 1 7 0',
-  archive:'M2 4h20v5H2Zm2 5v12h16V9m-11 4h6'
+  archive:'M2 4h20v5H2Zm2 5v12h16V9m-11 4h6', filter:'M4 6h16M7 12h10m-7 6h4'
 });
 for (const node of document.querySelectorAll('[data-icon]')) node.prepend(icon(node.dataset.icon));
 Hemo.tool($('#refresh'),'refresh','Refresh');
@@ -17,9 +17,14 @@ Hemo.searchKey($('#query'));
 const dialog = $('dialog'), field = $('#field input'), selected = new Set();
 const dates = new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'});
 const numbers = new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
+const counts = new Intl.NumberFormat();
 const collator = new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
+const filterToggle=$('#filterToggle'), filterPanel=$('#filterPanel');
+const filters=[$('#filterKind'),$('#filterDate'),$('#filterSize')];
+const sizeRanges={small:[0,2**20],medium:[2**20,100*2**20],large:[100*2**20,Infinity]};
 let fuzzy=false, ranked=false, inside=false, regex=false, controller;
-let path='', query='', entries=[], sort='name', direction=1, request=0, busy=false, truncated=false, limited=false, pending=false, omitted=0;
+let path='', query='', entries=[], sort='name', direction=1, request=0, busy=false, truncated=false, limited=false, pending=false, omitted=0, skipped=0;
+let visibleEntries=[];
 const renameDrafts=new Map();
 let discardRename, transferRequest;
 const parent = p => p.slice(0,p.lastIndexOf('/'));
@@ -47,6 +52,35 @@ function kind(entry) {
   if (/^(txt|md|docx?|pdf|csv|json|log)$/.test(ext)) return 'document';
   return 'file';
 }
+function filterEntries() {
+  const [type,days,band]=filters.map(control=>control.value);
+  if(!type && !days && !band) return entries;
+  let from, until;
+  if(days) {
+    const day=new Date(), year=day.getFullYear(), month=day.getMonth(), date=day.getDate();
+    // Calendar days in local time, including today (not a rolling 24-hour window).
+    until=new Date(year,month,date+1).getTime()/1000;
+    from=new Date(year,month,date-Number(days)+1).getTime()/1000;
+  }
+  const range=sizeRanges[band];
+  return entries.filter(entry=>
+    (!type || kind(entry)===type) &&
+    (!days || (Number.isFinite(entry.modified) && entry.modified>=from && entry.modified<until)) &&
+    (!range || (!entry.partial && Number.isFinite(entry.size) && entry.size>=range[0] && entry.size<range[1]))
+  );
+}
+function showFilters(open) {
+  filterPanel.hidden=!open;
+  filterToggle.setAttribute('aria-expanded',String(open));
+}
+function resetFilters() {
+  for(const control of filters) control.value='';
+}
+function showEmptyReset(show) {
+  const empty=$('#filterEmpty');
+  if(!show && empty.contains(document.activeElement)) filterToggle.focus();
+  empty.hidden=!show;
+}
 function notice(text='', folders=[]) {
   const box=$('#notice');
   box.hidden=!text;
@@ -64,7 +98,8 @@ function signIn(message='') {
   $('#workspace').hidden=$('#search').hidden=$('#refresh').hidden=$('#logout').hidden=$('#connection').hidden=true;
   $('#login').hidden=false;
   $('#authError').textContent=message;
-  entries=[]; selected.clear(); path=query=$('#query').value='';
+  entries=visibleEntries=[]; selected.clear(); path=query=$('#query').value='';
+  resetFilters(); showFilters(false);
   fuzzy=ranked=inside=regex=false; searchMode(false,false,false);
   for (const node of document.querySelectorAll('tbody,#volumes,#crumbs,#detail,#matches,#summary,#stats,#notice,#state')) node.replaceChildren();
   $('#username').value=$('#password').value=$('#token').value='';
@@ -139,9 +174,12 @@ function breadcrumbs() {
     bar.append(a);
   });
 }
-function state(text,failed=false) {
-  $('#state').className=failed?'hc-note':'hc-empty';
-  $('#state').hidden=!text; $('#state').textContent=text;
+function state(text,failed=false,detail='') {
+  const box=$('#state');
+  box.className=failed?'hc-note':detail?'hc-empty refine-empty':'hc-empty';
+  box.hidden=!text;
+  if(box.textContent===text+detail) return;
+  box.replaceChildren(...(detail ? [el('strong',text),el('p',detail)] : [text]));
 }
 function searchMode(match,text,pattern) {
   $('#fuzzy').checked=match;
@@ -160,6 +198,7 @@ function listing() {
 const fetchEntries=()=>api(listing(),null,controller.signal);
 function accept(data) {
   entries=data.entries; limited=!!data.limited; truncated=data.incomplete??data.truncated; pending=!!data.pending; omitted=data.omitted||0;
+  skipped=inside ? data.skipped||0 : 0;
 }
 // The server counts in short slices so it stays responsive. Ask until it is done.
 async function follow(id) {
@@ -170,20 +209,18 @@ async function follow(id) {
     if(busy || dialog.open) continue;
     let data;
     try { data=await fetchEntries(); failures=0; }
-    catch { if(++failures<5) continue; if(id===request) { pending=false; render(); } return; }
+    catch { if(++failures<5) continue; if(id===request) { pending=false; truncated=true; render(true); } return; }
     if(id!==request) return;
     if(busy || dialog.open) continue;
     accept(data);
-    const rows=[...document.querySelectorAll('tbody tr')], byPath=new Map(entries.map(e=>[e.path,e]));
+    const rows=[...document.querySelectorAll('tbody tr')], next=filterEntries(), byPath=new Map(next.map(e=>[e.path,e]));
     // Rows stay in place while counting, unless something appeared or vanished.
-    if(!pending || rows.length!==entries.length || rows.some(r=>!byPath.has(r.dataset.path))) {
-      for(const p of selected) if(!byPath.has(p)) selected.delete(p);
-      const focus=document.activeElement?.closest?.('tbody tr')?.dataset.path;
-      const spot=focus ? [...document.activeElement.closest('tr').querySelectorAll('a,input')].indexOf(document.activeElement) : -1;
-      render();
-      if(focus) [...document.querySelectorAll('tbody tr')].find(r=>r.dataset.path===focus)?.querySelectorAll('a,input')[spot]?.focus();
+    if(!pending || rows.length!==next.length || rows.some(r=>!byPath.has(r.dataset.path))) {
+      render(true);
     } else {
+      visibleEntries=next;
       for(const r of rows) [r.cells[4].textContent,r.cells[4].title]=amount(byPath.get(r.dataset.path));
+      updateSelection();
       footer();
     }
   }
@@ -198,15 +235,17 @@ async function load(message='', folders=[]) {
   const match=!!q && !text && params.get('fuzzy')==='1';
   const changed=next!==path || q!==query || match!==fuzzy || text!==inside || pattern!==regex;
   searchMode(match,text,pattern);
-  if(changed) { selected.clear(); $('#query').value=q; window.scrollTo(0,0); }
+  if(changed) { selected.clear(); resetFilters(); showFilters(false); $('#query').value=q; window.scrollTo(0,0); }
   viewer.close();
   if(dialog.open) dialog.close();
   $('#connection').hidden=false;
   Hemo.status($('#connection'),'connecting');
   for(const button of document.querySelectorAll('[data-sort]')) button.disabled=true;
   $('#mkdir').disabled=$('#upload').disabled=$('#all').disabled=true;
-  $('#stats').hidden=$('#actions').hidden=$('#context').hidden=true;
-  entries=[]; $('tbody').replaceChildren(); state(text?'Searching inside files…':q?'Searching…':'Loading files…'); notice(message,folders);
+  showEmptyReset(false);
+  $('#stats').hidden=$('#actions').hidden=$('#context').hidden=$('#refine').hidden=true;
+  $('#files table').hidden=false;
+  entries=visibleEntries=[]; $('tbody').replaceChildren(); state(text?'Searching inside files…':q?'Searching…':'Loading files…'); notice(message,folders);
   try {
     const result=await api('volumes',null,controller.signal);
     if(id!==request) return;
@@ -222,9 +261,8 @@ async function load(message='', folders=[]) {
     if(id!==request) return;
     accept(data);
     for(const button of document.querySelectorAll('[data-sort]')) button.disabled=false;
-    const visible=new Set(entries.map(e=>e.path));
-    for(const p of selected) if(!visible.has(p)) selected.delete(p);
     $('#mkdir').disabled=$('#upload').disabled=!!query || !data.writable;
+    $('#refine').hidden=false;
     render();
     Hemo.status($('#connection'),'live');
     if(pending) follow(id);
@@ -245,7 +283,7 @@ function updateSelection() {
   const n=selected.size;
   $('#actions').hidden=!n; $('#count').textContent=`${n} selected`;
   $('#rename').disabled=n!==1;
-  const includesFolder=entries.some(e=>selected.has(e.path) && e.dir);
+  const includesFolder=visibleEntries.some(e=>selected.has(e.path) && e.dir);
   const one=n===1 && !includesFolder ? [...selected][0] : '';
   $('#preview').hidden=!one || !(imageFile.test(one) || textFile(one) || /\.pdf$/i.test(one));
   $('#inspect').hidden=!archiveFile.test(one);
@@ -253,10 +291,10 @@ function updateSelection() {
   $('#compare').hidden=n!==2 || includesFolder || ![...selected].every(textFile);
   $('#zip').disabled=$('#tar').disabled=includesFolder || n>64;
   $('#copy').disabled=false;
-  $('#all').indeterminate=n>0 && n<entries.length;
-  $('#all').checked=n>0 && n===entries.length;
-  $('#all').disabled=!entries.length;
-  const locked=entries.some(e=>selected.has(e.path) && !e.writable);
+  $('#all').indeterminate=n>0 && n<visibleEntries.length;
+  $('#all').checked=n>0 && n===visibleEntries.length;
+  $('#all').disabled=!visibleEntries.length;
+  const locked=visibleEntries.some(e=>selected.has(e.path) && !e.writable);
   $('#move').disabled=$('#delete').disabled=locked;
   if(locked) { $('#rename').disabled=true; $('#count').textContent+=' · Read-only'; }
 }
@@ -492,7 +530,10 @@ function row(entry) {
   if(entry.matches) excerpts(tr.cells[1],entry);
   return tr;
 }
-function render() {
+function render(restoreFocus=false) {
+  const focus=restoreFocus ? document.activeElement : null;
+  const focusedRow=focus?.closest('tbody tr');
+  const spot=focusedRow ? [...focusedRow.querySelectorAll('a,input')].indexOf(focus) : -1;
   for(const button of document.querySelectorAll('[data-sort]')) {
     button.parentNode.removeAttribute('aria-sort');
     if(!ranked && button.dataset.sort===sort) button.parentNode.setAttribute('aria-sort',direction===1?'ascending':'descending');
@@ -502,30 +543,59 @@ function render() {
     if(a[sort]==null || b[sort]==null) return Number(a[sort]==null)-Number(b[sort]==null);
     return direction*(sort==='name' ? collator.compare(a.name,b.name) : a[sort]-b[sort]);
   });
-  $('tbody').replaceChildren(...entries.map(row));
+  visibleEntries=filterEntries();
+  const visible=new Set(visibleEntries.map(e=>e.path));
+  for(const p of selected) if(!visible.has(p)) selected.delete(p);
+  $('tbody').replaceChildren(...visibleEntries.map(row));
   updateSelection();
   footer();
+  if(focusedRow) {
+    const next=[...$('tbody').rows].find(r=>r.dataset.path===focusedRow.dataset.path)?.querySelectorAll('a,input')[spot];
+    (next || filterToggle).focus();
+  } else if(focus?.closest('#actions') && (focus.disabled || focus.closest('[hidden]'))) {
+    ($('#all').disabled ? filterToggle : $('#all')).focus();
+  }
 }
 function footer() {
   const hidden=omitted ? `${omitted} protected or linked item${omitted===1?'':'s'} not shown` : '';
-  state(entries.length ? '' : pending ? (query ? 'Searching…' : 'Loading files…') : inside ? 'No matching text.' : query ? 'No matching names. Try another search.' : hidden ? `Nothing to show here. ${hidden}.` : 'This folder is empty.');
-  const folders=entries.filter(e=>e.dir).length, files=entries.length-folders;
+  const active=filters.filter(control=>control.value).length, n=visibleEntries.length;
+  const empty=!!active && !n;
+  $('#filterCount').hidden=!active;
+  $('#filterCount').textContent=active ? ` ${active}` : '';
+  const summary=active ? `${counts.format(n)} of ${counts.format(entries.length)} returned` : `${counts.format(n)} ${n===1?'item':'items'}`;
+  if($('#refineSummary').textContent!==summary) $('#refineSummary').textContent=summary;
+  showEmptyReset(empty);
+  if(empty && document.activeElement===$('#resetFilters')) $('#resetEmpty').focus();
+  $('#resetFilters').hidden=!active || empty;
+  $('#files table').hidden=empty;
+  if(empty && entries.length) {
+    state('No items match these filters',false,pending ? 'More items may appear as results update. You can also clear the filters.' :
+      'Clear the filters to see all items returned here.');
+  } else {
+    state(n ? '' : pending ? (query ? 'Searching…' : 'Loading files…') : inside ? 'No matches in searched files' : query ? 'No matching names. Try another search.' : hidden ? `Nothing to show here. ${hidden}.` : 'This folder is empty.');
+  }
+  const folders=visibleEntries.filter(e=>e.dir).length, files=n-folders;
   $('#stats').hidden=false;
   const details=[];
-  if(limited) details.push('Showing up to 1,000 items. Sorting applies only to the displayed items. Narrow your search or open a smaller folder.');
+  if(limited) details.push('Showing up to 1,000 items. Sorting applies only to the displayed items. Filters can only refine returned items. Narrow your search or open a smaller folder.');
   if(pending) details.push(query ? 'Searching…' : 'Counting folder sizes…');
   else if(inside && truncated) details.push('Search limit reached. Try a smaller folder.');
   else if(query && truncated) details.push('Some folders were skipped or changed');
-  else if(hidden) details.push(hidden);
   else if(truncated) details.push('Some items could not be read');
+  if(hidden) details.push(hidden);
+  if(skipped) details.push(`${counts.format(skipped)} ${skipped===1?'entry':'entries'} skipped.`);
+  if(filters[2].value) details.push('Incomplete or unknown sizes excluded.');
   $('#stats').replaceChildren(el('span',`${folders} folder${folders===1?'':'s'} · ${files} file${files===1?'':'s'}`),
-    el('span',details.join(' ') || 'Hidden files included'));
+    el('span',details.join(' · ') || 'Hidden files included'));
 }
+filterToggle.onclick=()=>showFilters(filterPanel.hidden);
+for(const control of filters) control.onchange=()=>render();
+$('#resetFilters').onclick=$('#resetEmpty').onclick=()=>{ filterToggle.focus(); resetFilters(); render(); };
 for(const b of document.querySelectorAll('[data-sort]')) b.onclick=()=>{
   direction=!ranked && sort===b.dataset.sort ? -direction : 1; ranked=false; sort=b.dataset.sort; render();
 };
 $('#all').onchange=()=>{
-  selected.clear(); if($('#all').checked) entries.forEach(e=>selected.add(e.path)); render();
+  selected.clear(); if($('#all').checked) visibleEntries.forEach(e=>selected.add(e.path)); render();
 };
 $('#invert').onclick=()=>{
   selected.clear();
@@ -554,7 +624,9 @@ window.onhashchange=()=>load();
 document.addEventListener('keydown',event=>{
   if(dialog.open || viewer.open || $('#workspace').hidden || event.isComposing) return;
   if(event.key==='Escape') {
-    if(event.target===$('#query')) { $('#query').value=''; if(query) location.hash=url(path); }
+    if(!filterPanel.hidden && (filterPanel.contains(event.target) || event.target===filterToggle)) {
+      event.preventDefault(); showFilters(false); filterToggle.focus();
+    } else if(event.target===$('#query')) { $('#query').value=''; if(query) location.hash=url(path); }
     else if(selected.size) $('#clear').click();
   }
 });
@@ -562,7 +634,7 @@ document.addEventListener('keydown',event=>{
 const verbs={mkdir:'New folder',rename:'Rename',move:'Move',copy:'Copy',delete:'Delete',upload:'Upload'};
 function promptAction(op,files=[]) {
   if(busy) return;
-  const targets=op==='upload' ? files : entries.filter(e=>selected.has(e.path));
+  const targets=op==='upload' ? files : visibleEntries.filter(e=>selected.has(e.path));
   const destination=op==='copy' || op==='move';
   const remove=op==='delete';
   const editing=destination || op==='rename' || op==='mkdir';

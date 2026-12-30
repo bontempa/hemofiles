@@ -32,6 +32,23 @@ progress::-moz-progress-bar {background:var(--accent,var(--blue))}
 #crumbs a:hover {color:var(--blue)}
 #crumbs svg {color:var(--blue); width:20px; height:20px}
 #actions,#context {padding:10px 14px; border-bottom:1px solid var(--line)}
+#matches {overflow-wrap:anywhere; min-width:0}
+#refine {border-bottom:1px solid var(--line)}
+.refine-bar {display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px; padding:8px 14px}
+#refineSummary {color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums}
+#filterToggle[aria-expanded=true],#filterToggle:has(#filterCount:not([hidden])) {background:var(--tint); border-color:var(--blue)}
+#filterCount {border-radius:999px; padding:1px 6px; background:var(--blue); color:var(--on-blue); font-size:11px}
+#resetFilters {margin-inline-start:auto}
+#filterPanel {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px 12px; padding:12px 14px; background:var(--sink); border-top:1px solid var(--divider)}
+#filterPanel>div {display:grid; gap:4px; min-width:0}
+#filterPanel label {color:var(--muted); font-size:13px}
+#filterPanel select {width:100%; min-width:0; background:var(--card); color:var(--text)}
+#filterPanel select:hover {background:var(--raised)}
+#filterHint {grid-column:1/-1; margin:0; color:var(--muted); font-size:12px}
+#state.refine-empty {padding:28px 14px 8px}
+.refine-empty strong {font-size:16px; color:var(--text)}
+.refine-empty p {margin:4px 0 0; color:var(--muted)}
+#filterEmpty {display:flex; justify-content:center; padding:0 14px 24px; border-bottom:1px solid var(--divider)}
 #actions {background:var(--tint); border-radius:var(--radius) var(--radius) 0 0; position:sticky; top:calc(var(--top) + 1px + env(safe-area-inset-top)); z-index:1}
 #count,#matches {margin-right:auto}
 table {border-collapse:collapse; width:100%; table-layout:fixed; text-align:left}
@@ -125,6 +142,11 @@ footer {font-size:12px; padding:14px 18px; justify-content:space-between}
   #volumes progress {margin:7px auto 4px; width:85%}
   #crumbs {flex-basis:100%; gap:0 5px}
   .hc-head button {flex:1}
+  .refine-bar,#filterPanel {padding-inline:10px}
+  #filterPanel {grid-template-columns:repeat(2,minmax(0,1fr))}
+  #filterPanel>div:last-of-type {grid-column:1/-1}
+  #filterPanel select {font-size:16px}
+  #filterToggle,#resetFilters {padding-inline:8px}
   #actions:not([hidden]) ~ table :is(input,a,button) {scroll-margin-top:210px}
   #actions {gap:4px; padding:7px}
   #actions button {padding:0 6px; min-width:0; flex:auto}

@@ -70,12 +70,35 @@
       <div class="hc-note hc-warn" id="notice" role="status" hidden></div>
       <section class="hc-card" aria-label="Files">
         <div id="context" hidden><strong id="matches"></strong><button id="clearSearch">Close search</button></div>
+        <div id="refine" hidden>
+          <div class="refine-bar">
+            <button type="button" id="filterToggle" data-icon="filter" aria-expanded="false" aria-controls="filterPanel">Filters<span id="filterCount" hidden></span></button>
+            <span id="refineSummary" role="status"></span>
+            <button type="button" id="resetFilters" hidden>Clear filters</button>
+          </div>
+          <div id="filterPanel" hidden>
+            <div><label for="filterKind">Kind</label><select id="filterKind" name="kind">
+              <option value="">Any kind</option><option value="folder">Folders</option><option value="document">Documents</option>
+              <option value="image">Images</option><option value="video">Videos</option><option value="audio">Audio</option>
+              <option value="archive">Archives</option><option value="file">Other files</option>
+            </select></div>
+            <div><label for="filterDate">Modified</label><select id="filterDate" name="modified">
+              <option value="">Any date</option><option value="1">Today</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option>
+            </select></div>
+            <div><label for="filterSize">Size</label><select id="filterSize" name="size" aria-describedby="filterHint">
+              <option value="">Any size</option><option value="small">Under 1 MiB</option><option value="medium">1 to under 100 MiB</option><option value="large">100 MiB or more</option>
+            </select></div>
+            <p id="filterHint">Size filters use complete sizes only. Filters apply to the items returned here.</p>
+          </div>
+        </div>
         <div id="actions" hidden><strong id="count"></strong><button id="invert" title="Select unchecked visible items and clear checked items">Invert selection</button><button id="rename">Rename</button><button id="copy">Copy</button>
           <button id="preview" hidden>Preview</button><button id="inspect" hidden>Inspect archive</button>
           <button id="checksum" hidden>Checksum</button><button id="compare" hidden>Compare</button>
           <button id="zip" title="Up to 64 files, 4 MiB total">Download ZIP</button><button id="tar" title="Up to 64 files, 4 MiB total">Download TAR</button><button id="move">Move</button><button class="hc-danger" id="delete">Delete</button><button id="clear"></button></div>
         <table><thead><tr><th><label><input type="checkbox" id="all" aria-label="Select all visible items"></label></th><th><button data-sort="name">Name</button></th><th>Kind</th><th><button data-sort="modified">Modified</button></th><th><button data-sort="size">Size</button></th><th aria-label="Actions"></th></tr></thead><tbody translate="no"></tbody></table>
-        <div id="state" role="status"></div><footer id="stats"></footer>
+        <div id="state" role="status"></div>
+        <div id="filterEmpty" hidden><button type="button" id="resetEmpty">Clear filters</button></div>
+        <footer id="stats"></footer>
       </section>
     </main>
   </div>
