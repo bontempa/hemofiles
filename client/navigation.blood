@@ -1,0 +1,101 @@
+namespace files_client
+
+@derive(std.Json)
+priv struct Navigation {
+    path: str = ""
+    query: str = ""
+    match_names: bool = false
+    match_text: bool = false
+    regex: bool = false
+    old_path: str = ""
+    old_query: str = ""
+    old_names: bool = false
+    old_text: bool = false
+    old_regex: bool = false
+}
+@derive(std.Json)
+priv struct BrowseIntent {
+    names: bool
+    text: bool
+    regex: bool
+    route: str
+    changing: bool
+    working: str
+    title: str
+    fragment: Vec<Vec<str>>
+    params: Vec<Vec<str>>
+}
+
+priv fn navigate(input: Navigation) -> BrowseIntent {
+    let found = input.query != ""
+    let text = found && input.match_text
+    let pattern = text && input.regex
+    let names = found && !text && input.match_names
+    let changing = input.path != input.old_path || input.query != input.old_query || names != input.old_names || text != input.old_text || pattern != input.old_regex
+    let fragment: Vec<Vec<str>> = [["path",input.path.clone()]]
+    let params: Vec<Vec<str>> = [["path",input.path.clone()]]
+    if found { fragment.push(["q",input.query.clone()]); params.push(["q",input.query.clone()]) }
+    if text { fragment.push(["mode","text"]) }
+    if pattern { fragment.push(["regex","1"]); params.push(["regex","1"]) }
+    if names { fragment.push(["fuzzy","1"]); params.push(["fuzzy","1"]) }
+    let label = if text { "Text results" } else if names { "Fuzzy results" } else { "Results" }
+    BrowseIntent { names, text, regex: pattern, changing, fragment, params,
+        route: if text { "grep" } else if found { "search" } else { "list" },
+        working: if text { "Searching inside files…" } else if found { "Searching…" } else { "Loading files…" },
+        title: "$label for “${input.query}”" }
+}
+
+@derive(std.Json)
+priv struct CountPoll {
+    pending: bool
+    current: bool
+    hidden: bool = false
+    paused: bool = false
+    failed: u64 = 0
+    same_rows: bool = false
+}
+@derive(std.Json)
+priv struct PollIntent { stop: bool, delay: u64, fetch: bool, exhausted: bool, redraw: bool }
+priv fn poll(input: CountPoll) -> PollIntent {
+    let exhausted = input.failed >= 5
+    let stop = !input.pending || !input.current || exhausted
+    PollIntent { stop, delay: if input.hidden { 2000u64 } else { 150u64 }, fetch: !stop && !input.paused,
+        exhausted: input.current && exhausted, redraw: !input.pending || !input.same_rows }
+}
+
+@derive(std.Json)
+priv struct ResponseInfo {
+    status: u64
+    ok: bool
+    route: str
+    retry: u64 = 0
+}
+@derive(std.Json)
+priv struct ResponseIntent {
+    expired: bool = false
+    delay: u64 = 0
+    binary: bool = false
+}
+
+priv fn viewer_response(input: ResponseInfo) -> ResponseIntent {
+    if input.status == 503 && input.retry < 3 { return ResponseIntent { delay: 150*(input.retry+1) } }
+    ResponseIntent { expired: input.status == 401, binary: input.ok && input.route == "preview" }
+}
+
+test "text search overrides fuzzy, empty search clears both modes" {
+    let raw = Navigation { path: "Example/a+b", query: "🔎", match_names: true, match_text: true, regex: true }
+    let text = navigate(raw)
+    assert text.route == "grep" && text.regex && !text.names && text.fragment[2][0] == "mode" && text.params.len() == 3
+    raw.query = ""
+    let empty = navigate(raw)
+    assert empty.route == "list" && !empty.text && !empty.regex && empty.fragment.len() == 1
+}
+
+test "preview retries are bounded and do not retry an expired session" {
+    let expired = viewer_response(ResponseInfo { status: 401, route: "preview", ok: false })
+    assert expired.expired && expired.delay == 0 && !expired.binary
+    let preview = ResponseInfo { status: 503, route: "preview", ok: false, retry: 2 }
+    assert viewer_response(preview).delay == 450
+    preview.retry = 3
+    assert viewer_response(preview).delay == 0
+}

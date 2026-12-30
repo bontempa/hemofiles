@@ -30,7 +30,7 @@ hemofiles is a web file manager for the disks of one Linux machine. Browse, sear
 
 ## Releases
 
-CI builds and tests Linux amd64 and arm64 archives on temporary files, then starts a Docker image made from each tested archive. It also runs Chromium on amd64. A `vX.Y.Z` tag in `bontempa/hemofiles` publishes the multi-architecture image to GitHub Container Registry and uploads both native archives and `SHA256SUMS` to [Releases](https://github.com/bontempa/hemofiles/releases).
+CI builds and tests Linux amd64 and arm64 archives on temporary files, then starts a Docker image made from each tested archive. It also exercises the packaged WebAssembly client in Chromium on amd64. A `vX.Y.Z` tag in `bontempa/hemofiles` publishes the multi-architecture image to GitHub Container Registry and uploads both native archives and `SHA256SUMS` to [Releases](https://github.com/bontempa/hemofiles/releases).
 
 Download the archive for your processor and `SHA256SUMS`. Run `sha256sum -c SHA256SUMS --ignore-missing`, extract the archive and change into its directory before trying the example below. The binary needs glibc, libxcrypt and libsodium (Ubuntu 24.04: `libc6 libcrypt1 libsodium23`). Keep `web/` and `hemocore/` beside the binary.
 
@@ -72,12 +72,16 @@ rm -r -- "$work"
 
 ## Build
 
-You need Linux, Blood 0.0.25, Clang 16 or newer, LLD, and the development files of libxcrypt and libsodium.
+You need Linux, Blood 0.0.28, Clang 16 or newer, LLD, and the development files of libxcrypt and libsodium.
 
 ```sh
 blood pkg fetch
+blood check
+blood lint
 blood test
 blood build --release -o hemofiles
+(cd client && blood check && blood lint && blood test --engine vm)
+sh client/build.sh
 ```
 
 Set `BLOOD_CPU=generic` when building for an older processor than your own.

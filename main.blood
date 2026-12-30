@@ -8,7 +8,8 @@ priv fn send(fd: std.os.Fd, r: Reply) needs { Linux, std.sys.Net, std.sys.Clock 
         404 => "Not Found", 409 => "Conflict", 413 => "Payload Too Large", 416 => "Range Not Satisfiable",
         429 => "Too Many Requests", 503 => "Service Unavailable", _ => "Error"
     }
-    let head = "HTTP/1.1 ${r.status} $reason\r\nContent-Type: ${r.mime}\r\nContent-Length: $n\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n${r.extra}\r\n"
+    let script = if r.mime == "text/html; charset=utf-8" { " script-src 'self' 'wasm-unsafe-eval';" } else { "" }
+    let head = "HTTP/1.1 ${r.status} $reason\r\nContent-Type: ${r.mime}\r\nContent-Length: $n\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self';$script img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n${r.extra}\r\n"
     std.sys.Net.send(fd,head)?
     if !r.binary.is_empty() { std.sys.Net.send(fd,r.binary)?; return }
     if r.file < 0 { std.sys.Net.send(fd,r.body)?; return }
@@ -21,6 +22,9 @@ priv fn send(fd: std.os.Fd, r: Reply) needs { Linux, std.sys.Net, std.sys.Clock 
         let size = std.num.min(n-at,65536)
         let got = Linux.read(r.file,mut buf.slice_mut(0,size),r.offset+at)
         if got <= 0 { return }
+        // Do not complete a tagged response with new bytes if a writer has
+        // broken the lease, even if it did so while the read was in progress.
+        if r.leased && Linux.lease_valid(r.file) == 0 { return }
         let sent: u64 = 0
         while sent < got.to_u64() {
             if Linux.writable(fd.borrow().raw_fd()) == 0 { return }
@@ -80,7 +84,7 @@ priv fn serve(fd: std.os.Fd, listeners: Sockets, peer: u32, probe: bool, hosts: 
     let stream = req.method == "GET" && (req.route == "/api/download" || req.route == "/api/grep" || req.route == "/api/view" ||
         req.route == "/api/preview" || req.route == "/api/inspect" || req.route == "/api/checksum" || req.route == "/api/diff")
     let mutation = req.method == "POST" && (req.route == "/api/mkdir" || req.route == "/api/delete")
-    let job = if write || stream || mutation { Linux.job(listeners.app,listeners.health,listeners.tailnet,if stream { 2 } else if write { 1 } else { 0 }) } else { 0 }
+    let job = if write || stream || mutation { start_job(listeners,mut session.workers,stream,write) } else { 0 }
     if job < 0 { send(fd,problem(503,"Transfer busy; retry later"))?; return }
     if job == 2 { return }
     defer { if job == 1 { Linux.finish() } }
@@ -109,12 +113,17 @@ priv fn close_listeners(move sockets: Vec<std.os.Fd>) needs { std.sys.Net } {
 priv fn run(root: str, file: str, port: u16, persist: bool, mounted: bool, net: Network) -> u8
     needs { Linux, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let lan = net.prefix != 0
-    if lan && (!mounted || Linux.lan(-1,net.device,net.ip,net.prefix,0) != 1) {
-        std.sys.Stdio.eprintln("Require matching private IPv4 address, active Ethernet interface and prefix")
-        return 1
+    let lan_net = Lan {}
+    if lan {
+        let checked: Option<Lan> = if mounted { lan_preflight(net.device,net.ip,net.prefix) } else { .None }
+        let .Some(profile) = checked else {
+            std.sys.Stdio.eprintln("Require matching private IPv4 address, active Ethernet interface and prefix")
+            return 1
+        }
+        lan_net = profile
     }
     // Without a login there is no private file to pin or to hide from browsing.
-    let key = if net.open { Linux.open(-1,root,1,0) } else { Linux.open(-1,file,0,0) }
+    let key = if net.open { Linux.open(-1,root,1) } else { Linux.open(-1,file,0) }
     if key < 0 { std.sys.Stdio.eprintln("Cannot open credential file"); return 1 }
     defer Linux.close(key)
     let meta = [0i64; 8]
@@ -122,20 +131,21 @@ priv fn run(root: str, file: str, port: u16, persist: bool, mounted: bool, net: 
         std.sys.Stdio.eprintln("Require a private regular credential file")
         return 1
     }
-    let parent = Linux.open(-1,root,1,0)
+    let parent = Linux.open(-1,root,1)
     if parent < 0 { std.sys.Stdio.eprintln("Cannot open root"); return 1 }
     defer Linux.close(parent)
     let store = Store { parent, disks: [], token_dev: meta[5], token_ino: meta[6] }
     defer close_all(store)
     for name in volumes() {
-        let disk = Linux.open(parent,name,1,1)
+        let disk = open_volume(parent,name,1)
         if disk < 0 { std.sys.Stdio.eprintln("Missing or unsafe volume: $name"); return 1 }
         store.disks.push(disk)
     }
-    if Linux.roots(parent,key,store.disks[0],store.disks[1],store.disks[2],if mounted { 1 } else { 0 }) != 0 {
+    if !roots_allowed(store,key,mounted) {
         std.sys.Stdio.eprintln("Unsafe mount layout: --mounted requires three independent data devices and separate state")
         return 1
     }
+    Linux.private_umask()
     let reader = if net.open { -1 } else { Linux.reader(key) }
     if reader < 0 && !net.open { return 1 }
     defer { if reader >= 0 { Linux.close(reader) } }
@@ -143,7 +153,7 @@ priv fn run(root: str, file: str, port: u16, persist: bool, mounted: bool, net: 
     if net.open {
         std.sys.Stdio.eprintln("No sign-in: every device on ${net.device} and ${if net.devices.is_empty() { "no" } else { "each listed" }} Tailscale device can read and change these volumes")
     } else if lan {
-        if Linux.credentials(reader) != 1 { std.sys.Stdio.eprintln("Invalid private login file"); return 1 }
+        if !load_credential(reader) { std.sys.Stdio.eprintln("Invalid private login file"); return 1 }
     } else {
         let buf = std.bytes.Bytes.new()
         buf.resize(meta[1].to_u64(),0)
@@ -151,7 +161,7 @@ priv fn run(root: str, file: str, port: u16, persist: bool, mounted: bool, net: 
         token = (buf.to_str() ?? "").trim()
         if token.len() < 32 || token.contains("\n") { std.sys.Stdio.eprintln("Invalid token"); return 1 }
     }
-    let cache = if persist { Linux.cache(parent,store.disks[0],store.disks[1],store.disks[2],net.cache) } else { -1 }
+    let cache = if persist { open_cache(store,net.cache) } else { -1 }
     defer { if cache >= 0 { Linux.close(cache) } }
     if persist {
         if cache < 0 { std.sys.Stdio.eprintln("Require separate unlocked private cache (0700)"); return 1 }
@@ -165,15 +175,22 @@ priv fn run(root: str, file: str, port: u16, persist: bool, mounted: bool, net: 
     sockets.push(move listener)
     let fds = Sockets { app: sockets[0].borrow().raw_fd() }
     if lan {
-        if Linux.lan(fds.app,net.device,net.ip,net.prefix,1) != 1 { return 1 }
+        if !lan_listen(lan_net,fds.app) { return 1 }
         let local = std.sys.Net.listen(std.sys.SocketAddr.localhost(port),std.sys.ListenOptions {}) ?? return 1
         sockets.push(move local)
         fds.health = sockets[1].borrow().raw_fd()
     }
-    let hosts: Vec<Vec<str>> = [[authority(net.ip,port)],[authority("127.0.0.1",port)],[authority(net.tailnet,port)]]
+    let local_host = authority("127.0.0.1",port)
+    let hosts: Vec<Vec<str>> = [[authority(net.ip,port)],[local_host.clone()],[authority(net.tailnet,port)]]
+    let tail = Tailnet {}
     if !net.tailnet.is_empty() {
         // Accepts connections whenever Tailscale is up; it may start later or restart.
-        fds.tailnet = Linux.tailnet_listen(net.tailnet,net.devices,port.to_u32())
+        let .Some(profile) = tail_profile(net.tailnet,net.devices) else {
+            std.sys.Stdio.eprintln("Require Tailscale IPv4 addresses and a free port")
+            return 1
+        }
+        tail = profile
+        fds.tailnet = Linux.freebind_listen(tail.ip,port)
         if fds.tailnet < 0 { std.sys.Stdio.eprintln("Require Tailscale IPv4 addresses and a free port"); return 1 }
         sockets.push(std.os.from_raw(fds.tailnet))
         hosts[2].push(authority(net.name,port))
@@ -182,19 +199,19 @@ priv fn run(root: str, file: str, port: u16, persist: bool, mounted: bool, net: 
     std.sys.Stdio.eprintln("Hemofiles http://${hosts[0][0]}")
     let session = Session { open: net.open }
     loop {
-        let index = Linux.poll(fds.app,fds.health,fds.tailnet)
+        let index = listener_index(Linux.poll_ready(fds.app,fds.health,fds.tailnet))
         if index < 0 { return 1 }
         let client = std.sys.Net.accept(sockets[index.to_u64()]) ?? continue
         defer std.sys.Net.close_quiet(move client)
         let raw = client.borrow().raw_fd()
         let peer: u32 = 0
         if lan && index == 0 {
-            peer = Linux.lan(raw,net.device,net.ip,net.prefix,2)
+            peer = lan_peer(lan_net,raw)
             if peer == 0 { continue }
         } else if index == 2 {
-            peer = Linux.tailnet_peer(raw,net.tailnet,net.devices)
+            peer = tail_peer(tail,raw)
             if peer == 0 { continue }
-        } else if Linux.local(raw) != 1 { continue }
+        } else if !local_peer(raw) { continue }
         serve(client,fds,peer,index == 1,hosts[index.to_u64()],store,token,mut session) ?? ()
     }
 }
@@ -213,7 +230,7 @@ pub fn main() -> u8 {
         // Same positions as the login profile, with an empty credential path.
         let open = given.len() > 2 && given[2] == "--passwordless"
         let args: Vec<str> = []
-        // Last, and only without a login: --tailscale ADDRESS NAME DEVICE,DEVICE
+        // Last, and only on the passwordless LAN profile.
         let end = given.len()
         let tailnet = open && end > 4 && given[end-4] == "--tailscale"
         if tailnet { end -= 4 }

@@ -1,4 +1,4 @@
-"""Disposable end-to-end LAN test. Does not use an existing network, login or mount."""
+"""Disposable LAN and Tailscale profiles. Set HEMO_TEST_NATIVE_ONLY=1 to omit browser checks."""
 import ctypes, http.client, json, os, secrets, shlex, shutil, signal, socket, subprocess as sp, sys, tempfile, time
 from contextlib import ExitStack
 from pathlib import Path
@@ -18,6 +18,7 @@ if [i['ifname'] for i in json.loads(sp.check_output(['ip','-j','link']))]!=['lo'
 IP='10.20.4.10'
 PORT=8085
 ORIGIN=f'http://{IP}:{PORT}'
+NATIVE_ONLY=os.environ.get('HEMO_TEST_NATIVE_ONLY')=='1'
 
 
 def run(*args):
@@ -120,7 +121,7 @@ with ExitStack() as stack:
         run('ip','addr','add',ip,'dev','phone')
     run(*enter,'ip','route','add','10.20.8.0/24','dev','eth0')
     runtime=base/'app'; runtime.mkdir()
-    for name in ['hemofiles','web/app.js','web/style.css','web/index.html','hemocore/search.js','hemocore/search.css','hemocore/ui.css','hemocore/ui.js']:
+    for name in ['hemofiles','web/app.js','web/client.js','web/client.wasm','web/style.css','web/index.html','hemocore/search.js','hemocore/search.css','hemocore/ui.css','hemocore/ui.js']:
         (runtime/name).parent.mkdir(exist_ok=True)
         shutil.copy2(name,runtime/name)
     for name in h.VOLUMES: mount(base/name)
@@ -149,17 +150,21 @@ with ExitStack() as stack:
                    {'--mounted':'--persist'},{'--lan':'--bad'},{'--login-file':'--token-file'},
                    {str(cache):str(disk)},{str(base/h.SSD):str(disk)}):
         launch(change,True)
-    key.chmod(0o600); launch(reject=True)
+    for mode in (0o600,0o4400):
+        key.chmod(mode); launch(reject=True)
     key.chmod(0o400); os.link(key,base/'hardlink'); launch(reject=True); (base/'hardlink').unlink()
     # Reject any private credential bind copied from the served device.
     (disk/'login').write_bytes(record); (disk/'login').chmod(0o400)
     launch({str(config):str(disk)},True); (disk/'login').unlink()
     key.rename(config/'original'); key.symlink_to('original'); launch(reject=True)
     key.unlink(); (config/'original').rename(key)
-    for malformed in (record[:-1],record+b'\n',record.replace(b'$2b$',b'$1a$'),record.replace(b'$10$',b'$31$')):
+    for malformed in (record[:-1],record+b'\n',record.replace(b'$2b$',b'$1a$'),record.replace(b'$10$',b'$31$'),
+                      b'fi\0ture\n'+digest+b'\n',b'fixture\n'+synthetic_hash('')+b'\n'):
         key.chmod(0o600); key.write_bytes(malformed); key.chmod(0o400); launch(reject=True)
     key.chmod(0o600); key.write_bytes(record); key.chmod(0o400)
     p=launch()
+    # A different port must not let a second owner of the private cache start.
+    launch({str(PORT):str(PORT+1)},reject=True)
     assert local(404,'/') and local(404,'/api/volumes')
     request('/healthz',404); request('/api/volumes',401); request('/',200,src='10.20.6.5')
     # Keep the same valid source and destination but route via a different interface.
@@ -213,10 +218,12 @@ with ExitStack() as stack:
     request('/api/login',429,credentials)
     stop(p); p=launch()
     previous=login(); stop(p); p=launch(); request('/api/volumes',401,cookie=previous)
-    env={k:os.environ[k] for k in ('PATH','CHROMIUM','NODE_PATH')}
-    env.update(HOME=str(base),TMPDIR=str(base))
-    sp.run(['node','tests/lan.cjs'],input=json.dumps([namespace('net'),credentials]),text=True,env=env,timeout=40,check=True)
-    assert (disk/'mobile').is_dir() and any(cache.iterdir())
+    if not NATIVE_ONLY:
+        env={k:os.environ[k] for k in ('PATH','CHROMIUM','NODE_PATH')}
+        env.update(HOME=str(base),TMPDIR=str(base))
+        sp.run(['node','tests/lan.cjs'],input=json.dumps([namespace('net'),credentials]),text=True,env=env,timeout=40,check=True)
+        assert (disk/'mobile').is_dir()
+    assert any(cache.iterdir())
     stop(p)
     # Passwordless profile: the same command without a credential or its bind.
     with_login=command[:]
@@ -239,8 +246,9 @@ with ExitStack() as stack:
     request('/api/volumes',403,headers={'Origin':'http://other.invalid'})
     request('/api/mkdir',400,{'path':h.HDD+'/bad'},headers={'X-Forwarded-For':IP})
     assert not (disk/'bad').exists()
-    sp.run(['node','tests/lan.cjs'],input=json.dumps([namespace('net'),None]),text=True,env=env,timeout=40,check=True)
-    assert (disk/'open').is_dir()
+    if not NATIVE_ONLY:
+        sp.run(['node','tests/lan.cjs'],input=json.dumps([namespace('net'),None]),text=True,env=env,timeout=40,check=True)
+        assert (disk/'open').is_dir()
     stop(p)
     # Named Tailscale devices. tailscale0 appears only after the server has started.
     TS='100.100.4.7'; NAME='fixture.example.ts.net'; DEVICE='100.100.4.9'; STRANGER='100.100.4.10'
@@ -248,7 +256,8 @@ with ExitStack() as stack:
     command[:]=with_login+tail; launch(reject=True)
     command[:]=lan_only+tail
     for change in ({TS:IP},{TS:'0.0.0.0'},{NAME:'Fixture.example'},{NAME:'fixture'},{tail[3]:''},{tail[3]:DEVICE+','},
-                   {tail[3]:'10.20.4.23'},{tail[3]:TS},{tail[3]:DEVICE+' '+STRANGER},{'--tailscale':'--tailnet'}):
+                   {tail[3]:'10.20.4.23'},{tail[3]:TS},{tail[3]:DEVICE+' '+STRANGER},
+                   {tail[3]:','.join([DEVICE]*17)},{'--tailscale':'--tailnet'}):
         launch(change,True)
     p=launch()
     def tailscale_up():
@@ -288,6 +297,7 @@ with ExitStack() as stack:
     run('ip','route','del',TS+'/32'); run(*enter,'ip','route','del',DEVICE+'/32')
     device('/api/volumes',200); assert not (disk/'bad').exists()
     stop(p)
+
     output=log_path.read_bytes()
     assert not any(value in output for value in (password.encode(),digest,b'fixture',c1.encode(),c2.encode()))
     print('PASS bwrap LAN profile: peer/device, exact origin/host, no forwarding, login format, session rotation/revocation, rate limit, health separation, private mounts, no credentials in logs; passwordless: peers, origin, no login routes; Tailscale: listed devices, late start, restart, wrong interface')

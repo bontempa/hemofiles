@@ -30,7 +30,7 @@ priv fn measure_tree(fd: i32, depth: u64, mut total: u64) -> bool needs { Linux 
         if kind == 1 { total += m[1].to_u64() }
         if kind == -1 { return false }
         if kind != 2 { continue }
-        let child = Linux.open(fd,name,1,0)
+        let child = Linux.open(fd,name,1)
         if child < 0 { return false }
         defer Linux.close(child)
         if !measure_tree(child,depth+1,mut total) { return false }
@@ -44,7 +44,7 @@ priv fn measure(args: Vec<str>) -> u8 needs { Linux, std.sys.Fs, std.sys.Stdio }
     let failed = false
     for i in 3..args.len() {
         if !valid(args[i],true) { return 2 }
-        let fd = Linux.open(-1,"${args[2]}/${args[i]}",1,0)
+        let fd = Linux.open(-1,"${args[2]}/${args[i]}",1)
         let total: u64 = 0
         if fd < 0 || !measure_tree(fd,0,mut total) {
             std.sys.Stdio.eprintln("Cannot measure ${args[i]}")

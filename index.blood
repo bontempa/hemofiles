@@ -158,7 +158,7 @@ priv fn record(store: Store, fd: i32, name: str, needle: str, mut ix: FolderInde
         }
         ix.included.push(at)
     }
-    let child = Linux.open(fd,name,0,0)
+    let child = Linux.open(fd,name,0)
     if child < 0 { leave_out(store,fd,name,path,mut ix); return }
     defer Linux.close(child)
     let m = [0i64; 8]

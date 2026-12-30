@@ -1,0 +1,106 @@
+namespace hemofiles
+
+priv struct Lan {
+    ip: u32 = 0
+    mask: u32 = 0
+    device: str = ""
+    index: u32 = 0
+}
+
+priv fn lan_usable(ip: u32, mask: u32) -> bool {
+    let hosts = mask ^ 0xffffffff
+    let host = ip & hosts
+    host != 0 && host != hosts && (ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8)
+}
+
+priv fn lan_interface(net: Lan) -> u32 needs { Linux } {
+    let data = [0u32; 4]
+    if Linux.interface(net.device,net.ip,mut data) != 1 { return 0 }
+    // Linux IFF_UP|IFF_BROADCAST|IFF_RUNNING, never LOOPBACK|POINTOPOINT.
+    if data[0] == 0 || (net.index != 0 && data[0] != net.index) || data[1] != 1 ||
+        (data[2] & 67) != 67 || (data[2] & 24) != 0 || data[3] != net.mask { return 0 }
+    data[0]
+}
+
+priv fn lan_preflight(device: str, address: str, prefix: u32) -> Option<Lan> needs { Linux } {
+    if prefix < 16 || prefix > 30 { return .None }
+    let mask = 0xffffffffu32 << (32-prefix)
+    let ip = Linux.ipv4(address)
+    if !lan_usable(ip,mask) { return .None }
+    let net = Lan { ip, mask, device: device.clone() }
+    net.index = lan_interface(net)
+    if net.index == 0 { return .None }
+    .Some(net)
+}
+
+priv fn lan_listen(net: Lan, fd: i32) -> bool needs { Linux } {
+    lan_interface(net) != 0 && Linux.endpoint(fd,0) == net.ip && Linux.bind_device(fd,net.device) == 1
+}
+
+priv fn lan_source(net: Lan, src: u32) -> bool {
+    src != net.ip && lan_usable(src,net.mask) && (src & net.mask) == (net.ip & net.mask)
+}
+
+priv fn lan_peer(net: Lan, fd: i32) -> u32 needs { Linux } {
+    if lan_interface(net) == 0 || Linux.endpoint(fd,0) != net.ip { return 0 }
+    let bound = std.bytes.Bytes.new()
+    bound.resize(16,0)
+    let size = Linux.bound_device(fd,mut bound.slice_mut(0,16))
+    if size <= 0 || (bound.to_str_range(0,size.to_u64()) ?? "") != net.device { return 0 }
+    let src = Linux.endpoint(fd,1)
+    if lan_source(net,src) { src } else { 0 }
+}
+
+priv fn local_peer(fd: i32) -> bool needs { Linux } {
+    Linux.endpoint(fd,0) == 0x7f000001 && Linux.endpoint(fd,1) == 0x7f000001
+}
+
+priv struct Tailnet { ip: u32 = 0, devices: Vec<u32> = [] }
+
+priv fn tail_range(ip: u32) -> bool { ip >> 22 == 0x191 }
+
+priv fn tail_profile(addr: str, devices: str) -> Option<Tailnet> needs { Linux } {
+    let ip = Linux.ipv4(addr)
+    if !tail_range(ip) { return .None }
+    let peers: Vec<u32> = []
+    for device in devices.split(",") {
+        let peer = Linux.ipv4(device)
+        if peers.len() == 16 || !tail_range(peer) || peer == ip { return .None }
+        peers.push(peer)
+    }
+    if peers.is_empty() { return .None }
+    .Some(Tailnet { ip, devices: peers })
+}
+
+priv fn tail_peer(net: Tailnet, fd: i32) -> u32 needs { Linux } {
+    if Linux.endpoint(fd,0) != net.ip { return 0 }
+    let peer = Linux.endpoint(fd,1)
+    if !net.devices.contains(peer) { return 0 }
+    let index = Linux.ifindex("tailscale0")
+    if index != 0 && Linux.ingress(fd) == index { peer } else { 0 }
+}
+
+priv fn listener_index(ready: i32) -> i32 {
+    if (ready & 2) != 0 { 1 } else if (ready & 1) != 0 { 0 } else if (ready & 4) != 0 { 2 } else { -1 }
+}
+
+test "LAN admission excludes self, network, broadcast and off-prefix sources" {
+    let net = Lan { ip: 0x0a14040a, mask: 0xfffffc00 }
+    assert lan_source(net,0x0a140605)
+    assert !lan_source(net,0x0a14040a)
+    assert !lan_source(net,0x0a140400)
+    assert !lan_source(net,0x0a1407ff)
+    assert !lan_source(net,0x0a140802)
+    assert !lan_source(net,0x7f000001)
+}
+
+test "tailnet range and listener priority" {
+    assert !tail_range(0x643fffff)
+    assert tail_range(0x64400000)
+    assert tail_range(0x647fffff)
+    assert !tail_range(0x64800000)
+    assert listener_index(7) == 1
+    assert listener_index(5) == 0
+    assert listener_index(4) == 2
+    assert listener_index(0) == -1
+}

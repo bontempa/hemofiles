@@ -9,6 +9,7 @@ priv struct Reply {
     file: i32 = -1
     offset: u64 = 0
     length: u64 = 0
+    leased: bool = false
 }
 
 priv fn json(body: str) -> Reply { Reply { body: body.clone() } }
@@ -30,6 +31,7 @@ priv struct Request {
     marker: str = ""
     cookie: str = ""
     range: str = ""
+    if_range: Option<str> = .None
     length: u64 = 0
 }
 
@@ -76,6 +78,7 @@ priv fn parse(text: str) -> Option<Request> {
             "origin" => r.origin = v,
             "x-hemofiles" => r.marker = v,
             "range" => r.range = v,
+            "if-range" => r.if_range = .Some(v),
             "content-length" => {
                 let .Some(n) = number(v) else { return .None }
                 r.length = n
@@ -105,6 +108,7 @@ priv struct Session {
     expires: u64 = 0
     reset: u64 = 0
     failures: u64 = 0
+    workers: Workers = Workers {}
 }
 
 priv fn same(a: str, b: str) -> bool {
@@ -165,7 +169,7 @@ priv fn login(token: str, peer: u32, data: [u8], mut session: Session) -> Reply 
     if peer != 0 {
         session.failures += 1
         let input = std.json.decode_bytes<LocalLogin>(data) ?? return problem(400,"Invalid credentials format")
-        if Linux.password(input.username,input.password) != 1 { return problem(401,"Invalid username or password") }
+        if !password_match(input.username,input.password) { return problem(401,"Invalid username or password") }
         session.failures -= 1
     } else {
         let input = std.json.decode_bytes<Login>(data) ?? return problem(400,"Invalid credentials format")
@@ -173,7 +177,7 @@ priv fn login(token: str, peer: u32, data: [u8], mut session: Session) -> Reply 
     }
     let bytes = std.sys.Random.bytes(32) ?? return problem(503,"Randomness unavailable")
     clear_indexes(mut session.indexes)
-    Linux.revoke()
+    revoke(mut session.workers)
     session.peer = peer
     session.id = std.enc.hex_str(bytes)
     session.expires = now+28_800_000_000_000
@@ -194,7 +198,7 @@ priv fn dispatch(store: Store, token: str, mut session: Session, r: Request, dat
             "/api/archive" => return media_pack(store,data),
             "/api/login" => return login(token,r.peer,data,mut session),
             "/api/logout" => {
-                Linux.revoke()
+                revoke(mut session.workers)
                 session.id = ""
                 session.expires = 0
                 clear_indexes(mut session.indexes)
@@ -213,6 +217,11 @@ priv fn dispatch(store: Store, token: str, mut session: Session, r: Request, dat
         "/hemocore/search.js" => asset("hemocore/search.js","text/javascript; charset=utf-8"),
         "/hemocore/search.css" => asset("hemocore/search.css","text/css; charset=utf-8"),
         "/app.js" => asset("web/app.js","text/javascript; charset=utf-8"),
+        "/client.js" => asset("web/client.js","text/javascript; charset=utf-8"),
+        "/client.wasm" => {
+            let binary = std.sys.Fs.read("web/client.wasm") ?? return problem(404,"UI asset unavailable")
+            Reply { binary, mime: "application/wasm" }
+        },
         "/style.css" => asset("web/style.css","text/css; charset=utf-8"),
         "/healthz" => json("{\"status\":\"ok\"}"),
         "/api/volumes" => capacity(store,session.open),
@@ -231,7 +240,7 @@ priv fn dispatch(store: Store, token: str, mut session: Session, r: Request, dat
         "/api/diff" => compare_files(store,r.path,r.other),
         "/api/inspect" => media_inspect(store,r.path),
         "/api/preview" => media_preview(store,r.path),
-        "/api/download" => download(store,r.path,r.range),
+        "/api/download" => download(store,r.path,r.range,r.if_range,client.borrow().raw_fd()),
         _ => problem(404,"Unknown route")
     }
 }

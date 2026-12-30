@@ -52,12 +52,12 @@ priv fn action(store: Store, route: str, data: [u8], client: std.os.Fd) -> Reply
     let fd = lookup(store,a.before,1)
     if fd < 0 { return problem(404,"Parent unavailable") }
     defer Linux.close(fd)
-    if route != "/api/copy" && Linux.permit(fd,1) == 0 { return problem(403,"Read-only parent") }
+    if route != "/api/copy" && Linux.access(fd,1) == 0 { return problem(403,"Read-only parent") }
     if route == "/api/mkdir" {
         if Linux.mkdir(fd,a.after) != 0 { return problem(409,"Folder exists or cannot be created") }
         return ok()
     }
-    let child = Linux.open(fd,a.after,0,0)
+    let child = Linux.open(fd,a.after,0)
     if child < 0 { return problem(404,"Source unavailable") }
     defer Linux.close(child)
     let info = [0i64; 8]
@@ -77,7 +77,7 @@ priv fn action(store: Store, route: str, data: [u8], client: std.os.Fd) -> Reply
     let dest = lookup(store,b.before,1)
     if dest < 0 { return problem(404,"Destination folder unavailable") }
     defer Linux.close(dest)
-    if Linux.permit(dest,1) == 0 { return problem(403,"Read-only destination") }
+    if Linux.access(dest,1) == 0 { return problem(403,"Read-only destination") }
     if route == "/api/copy" || path.split("/")[0] != to.split("/")[0] {
         return transfer(store,path,to,fd,child,dest,route == "/api/move",client.borrow().raw_fd())
     }
@@ -110,17 +110,50 @@ priv fn interval(header: str, size: u64) -> Option<Span> {
     .Some(Span { start: first, end: std.num.min(size-1,last) })
 }
 
-priv fn download(store: Store, path: str, range: str) -> Reply needs { Linux } {
+// Hash the exact representation under a read lease. Metadata alone can miss
+// same-size rewrites; keep the lease through streaming so the digest and the
+// bytes describe the same version. Give up rather than advertise an unsafe tag.
+priv fn download_tag(fd: i32, length: u64, client: i32) -> str needs { Linux, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let hash = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.new()
+    buf.resize(262144,0)
+    let at: u64 = 0
+    while at < length {
+        if Linux.disconnected(client) != 0 || Linux.lease_valid(fd) == 0 ||
+            std.sys.Clock.now()-start > 20_000_000_000 { return "" }
+        let got = Linux.read(fd,mut buf.slice_mut(0,std.num.min(length-at,buf.len())),at)
+        if got <= 0 { return "" }
+        hash.update(buf.view_range(0,got.to_u64()))
+        at += got.to_u64()
+    }
+    if Linux.lease_valid(fd) == 0 { return "" }
+    "\"sha256-${std.enc.hex_str(hash.finish())}\""
+}
+
+priv fn download(store: Store, path: str, range: str, if_range: Option<str>, client: i32) -> Reply
+    needs { Linux, std.sys.Clock } {
     let info = [0i64; 8]
     let fd = open_file(store,path,mut info)
     if fd < 0 { return problem(404,"File unavailable") }
+    let tag = ""
+    if lease_read(fd) {
+        if inspect(store,fd,mut info) && info[1] >= 0 { tag = download_tag(fd,info[1].to_u64(),client) }
+        if tag == "" { Linux.lease_drop(fd) }
+    }
+    if tag == "" && (!inspect(store,fd,mut info) || info[1] < 0) {
+        Linux.close(fd)
+        return problem(404,"File unavailable")
+    }
     let length = info[1].to_u64()
     let parts = path.split("/")
     let name = ""
     std.enc.push_percent(mut name,parts[parts.len()-1],.Component)
-    let r = Reply { file: fd, mime: "application/octet-stream", length,
+    let r = Reply { file: fd, mime: "application/octet-stream", length, leased: tag != "",
         extra: "Accept-Ranges: bytes\r\nContent-Disposition: attachment; filename*=UTF-8''$name\r\n" }
-    if range != "" {
+    if tag != "" { r.extra.push("ETag: $tag\r\n") }
+    // Dates, weak tags, malformed tags and unvalidated versions cannot resume.
+    if range != "" && (if_range is .None || (tag != "" && if_range is .Some(value) && value == tag)) {
         let .Some(span) = interval(range,length) else {
             Linux.close(fd)
             let err = problem(416,"Unsatisfiable range")

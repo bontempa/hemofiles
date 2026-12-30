@@ -1,4 +1,5 @@
 import { mountSearch } from '/hemocore/search.js';
+import { files as client, clientReady, loadClient } from '/client.js';
 const $ = selector => document.querySelector(selector);
 const {el,icon}=Hemo;
 Object.assign(Hemo.shapes, {
@@ -13,7 +14,6 @@ Hemo.tool($('#logout'),'logout','Sign out');
 Hemo.tool($('#clear'),'close','Clear selection');
 Hemo.tool($('#search button'),'go','Search');
 Hemo.theme($('#theme'));
-Hemo.searchKey($('#query'));
 const dialog = $('dialog'), field = $('#field input'), selected = new Set();
 const dates = new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'});
 const numbers = new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
@@ -21,53 +21,49 @@ const counts = new Intl.NumberFormat();
 const collator = new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
 const filterToggle=$('#filterToggle'), filterPanel=$('#filterPanel');
 const filters=[$('#filterKind'),$('#filterDate'),$('#filterSize')];
-const sizeRanges={small:[0,2**20],medium:[2**20,100*2**20],large:[100*2**20,Infinity]};
 let fuzzy=false, ranked=false, inside=false, regex=false, controller;
-let path='', query='', entries=[], sort='name', direction=1, request=0, busy=false, truncated=false, limited=false, pending=false, omitted=0, skipped=0;
+let path='', query='', entries=[], sort='name', reverse=false, request=0, busy=false;
+let listStatus={};
 let visibleEntries=[];
-const renameDrafts=new Map();
-let discardRename, transferRequest;
-const parent = p => p.slice(0,p.lastIndexOf('/'));
-const url = (p,q='',match=false,text=false,pattern=false) => '#'+new URLSearchParams({path:p,...(q ? {q} : {}),...(q && text ? {mode:'text',...(pattern ? {regex:1} : {})} : q && match ? {fuzzy:1} : {})});
+const renderedEntries=new WeakMap();
+let listRoute='';
+let phase='cold', accountForm, sessionEpoch=0;
+let editState, editGuard=false, transferRequest, operation, uploadFiles;
+const composition=new WeakSet();
+for(const input of [$('#query'),field]) {
+  input.addEventListener('compositionstart',()=>composition.add(input));
+  input.addEventListener('compositionend',()=>composition.delete(input));
+}
+const composing=event=>event.isComposing || event.keyCode===229 || composition.has(event.target);
+const url = p => '#'+new URLSearchParams({path:p});
+const fragment = intent => '#'+new URLSearchParams(intent.fragment);
 function size(n) {
   if (!Number.isFinite(n) || n<0) return '—';
   let unit=0;
   while (n>=1024 && unit<5) { n/=1024; unit++; }
   return numbers.format(n)+'\u00a0'+['B','KiB','MiB','GiB','TiB','PiB'][unit];
 }
-// A partial folder still shows what was counted; never a blank without a reason.
-function amount(entry) {
-  if(!entry.partial) return [size(entry.size),''];
-  if(pending) return [entry.size ? size(entry.size)+'…' : 'Counting…','Still counting'];
-  return entry.size ? ['≥\u00a0'+size(entry.size),'At least this much. Part of this folder cannot be read.']
-    : ['Not readable','This folder cannot be read.'];
-}
-function kind(entry) {
-  if (entry.dir) return 'folder';
-  const ext=entry.name.split('.').pop().toLowerCase();
-  if (/^(png|jpe?g|gif|webp|svg|heic|avif)$/.test(ext)) return 'image';
-  if (/^(mp4|mkv|avi|mov|webm)$/.test(ext)) return 'video';
-  if (/^(mp3|wav|flac|m4a|ogg)$/.test(ext)) return 'audio';
-  if (/^(tar|gz|zip|xz|7z|rar|zst)$/.test(ext)) return 'archive';
-  if (/^(txt|md|docx?|pdf|csv|json|log)$/.test(ext)) return 'document';
-  return 'file';
-}
-function filterEntries() {
-  const [type,days,band]=filters.map(control=>control.value);
-  if(!type && !days && !band) return entries;
-  let from, until;
-  if(days) {
-    const day=new Date(), year=day.getFullYear(), month=day.getMonth(), date=day.getDate();
-    // Calendar days in local time, including today (not a rolling 24-hour window).
-    until=new Date(year,month,date+1).getTime()/1000;
-    from=new Date(year,month,date-Number(days)+1).getTime()/1000;
+const quantity = view => view.unit ? view.prefix+numbers.format(view.number)+'\u00a0'+view.unit+view.suffix : view.text;
+function projectListing(order) {
+  const [kind,days,band]=filters.map(control=>control.value);
+  const day=new Date(), year=day.getFullYear(), month=day.getMonth(), date=day.getDate();
+  const ranks=[];
+  // Intl.Collator has no key API; assign equal weights to equivalent names.
+  if(order==='name') {
+    const names=entries.map((e,i)=>i).sort((a,b)=>collator.compare(entries[a].name,entries[b].name));
+    names.forEach((i,at)=>{
+      const previous=names[at-1];
+      ranks[i]=at && !collator.compare(entries[i].name,entries[previous].name) ? ranks[previous] : at;
+    });
   }
-  const range=sizeRanges[band];
-  return entries.filter(entry=>
-    (!type || kind(entry)===type) &&
-    (!days || (Number.isFinite(entry.modified) && entry.modified>=from && entry.modified<until)) &&
-    (!range || (!entry.partial && Number.isFinite(entry.size) && entry.size>=range[0] && entry.size<range[1]))
-  );
+  return client.listing({
+    rows:entries.map(({name,dir,writable,partial,modified,size,path},i)=>({
+      name,path,dir,writable,partial,modified:modified??null,size:size??null,rank:ranks[i]??0,selected:selected.has(path)
+    })), kind,days,band,
+    from:days ? new Date(year,month,date-Number(days)+1).getTime()/1000 : 0,
+    until:new Date(year,month,date+1).getTime()/1000,
+    sort:order,reverse,...listStatus,query:!!query,inside
+  });
 }
 function showFilters(open) {
   filterPanel.hidden=!open;
@@ -91,86 +87,149 @@ function notice(text='', folders=[]) {
     box.append(' · ',link);
   }
 }
-function signIn(message='') {
+function signIn(message='') { transitionSession('expire',{reason:message}); }
+function clearSession(message,handoff) {
+  sessionEpoch++;
   request++; controller?.abort();
   viewer.close();
-  dialog.close();
+  const transfer=transferRequest;
+  editEvent('reset');
+  transfer?.abort();
   $('#workspace').hidden=$('#search').hidden=$('#refresh').hidden=$('#logout').hidden=$('#connection').hidden=true;
   $('#login').hidden=false;
+  $('#resume').hidden=!handoff;
+  $('#login button[type="submit"]').hidden=handoff;
+  $('#localLogin').hidden=handoff || !accountForm;
+  $('#tokenLogin').hidden=handoff || accountForm;
   $('#authError').textContent=message;
   entries=visibleEntries=[]; selected.clear(); path=query=$('#query').value='';
+  listRoute=''; listStatus={};
   resetFilters(); showFilters(false);
-  fuzzy=ranked=inside=regex=false; searchMode(false,false,false);
-  for (const node of document.querySelectorAll('tbody,#volumes,#crumbs,#detail,#matches,#summary,#stats,#notice,#state')) node.replaceChildren();
+  fuzzy=ranked=inside=regex=false; searchMode(client.controls({event:'mode'}));
+  for (const node of document.querySelectorAll('tbody,#volumes,#crumbs,#detail,#error,#matches,#summary,#stats,#notice,#state')) node.replaceChildren();
+  $('#browseAgain').removeAttribute('href');
   $('#username').value=$('#password').value=$('#token').value='';
-  field.value=''; renameDrafts.clear();
+  field.value=''; composition.delete(field); composition.delete($('#query'));
 }
 class RequestError extends Error {
   constructor(message,checkPaths=false) { super(message); this.checkPaths=checkPaths; }
 }
-async function api(route,data,signal) {
+function transport(route,data,signal) {
   const raw=data instanceof File;
-  const response=await fetch('/api/'+route,{
+  return fetch('/api/'+route,{
     cache:'no-store', redirect:'error', signal,
     ...(data ? {method:'POST', headers:{'X-Hemofiles':'1','Content-Type':raw?'application/octet-stream':'application/json'},
       body:raw ? data : JSON.stringify(data)} : {})
   });
-  if (response.status===401 && route!=='login') {
-    signIn(route==='volumes' && !path ? '' : 'Your session expired. Sign in again.');
+}
+async function api(route,data,signal) {
+  const epoch=sessionEpoch;
+  const response=await transport(route,data,signal);
+  if(epoch!==sessionEpoch || signal?.aborted) throw new DOMException('Request superseded','AbortError');
+  const meta={event:'response',route,status:response.status,written:!!data};
+  const intent=client.session(meta);
+  if(intent.expired) {
+    signIn();
     throw new RequestError('Sign in again.');
   }
-  if(response.ok && route==='archive') return response.blob();
-  const payload=response.status===204 ? {} : await response.json();
-  if (!response.ok) throw new RequestError(payload.error || `Request failed (${response.status}).`,payload.checkPaths===true || response.status===502 || response.status===504);
+  if(intent.binary) return response.blob();
+  let payload, decoded=true;
+  try { payload=response.status===204 ? {} : await response.json(); }
+  catch(error) {
+    if(!(error instanceof SyntaxError)) throw error;
+    decoded=false;
+  }
+  if(epoch!==sessionEpoch || signal?.aborted) throw new DOMException('Request superseded','AbortError');
+  if(!response.ok || data || !decoded) {
+    const outcome=client.session({...meta,parsed:true,decoded,acknowledged:payload?.ok===true,
+      reason:typeof payload?.error==='string' ? payload.error : '',check_paths:payload?.checkPaths===true});
+    if(outcome.denied) throw new RequestError(outcome.message,outcome.uncertain);
+  }
   return payload;
 }
-// The server accepts only its numeric Host. This selects the form, never the auth policy.
-const localAccount=location.hostname!=='127.0.0.1';
-$('#localLogin').hidden=!localAccount;
-$('#tokenLogin').hidden=localAccount;
-for(const input of [$('#username'),$('#password'),$('#token')]) {
-  input.disabled=input.id==='token' ? localAccount : !localAccount;
-  input.required=!input.disabled;
+function transitionSession(event,data={}) {
+  const view=client.session({event,phase,...data});
+  phase=view.phase;
+  switch(view.command) {
+    case 'forget': history.replaceState(null,'',location.pathname); // fall through
+    case 'reset': clearSession(view.message,false); break;
+    case 'handoff': clearSession(view.message,true); break;
+    case 'navigate': location.reload(); break;
+    case 'workspace':
+      $('#login').hidden=true;
+      $('#refresh').hidden=$('#workspace').hidden=$('#search').hidden=false;
+      $('#logout').hidden=!view.logout;
+      break;
+    case 'offline': showOffline(view.message); break;
+    case 'login-error': $('#authError').textContent=view.message; $(accountForm?'#password':'#token').focus(); break;
+    case 'toast': Hemo.toast(view.message,true); break;
+  }
+  return view;
+}
+$('#resume').onclick=()=>transitionSession('resume');
+function showOffline(message) {
+  $('#workspace').hidden=$('#refresh').hidden=$('#connection').hidden=false;
+  Hemo.status($('#connection'),'offline'); state(message,true);
+}
+async function boot() {
+  try { await loadClient(); }
+  catch(error) {
+    $('#mkdir').disabled=$('#upload').disabled=$('#all').disabled=true;
+    for(const b of document.querySelectorAll('[data-sort]')) b.disabled=true;
+    for(const id of ['actions','context','refine','stats']) $('#'+id).hidden=true;
+    showOffline(error.message+' Refresh to retry.'); return;
+  }
+  const intent=transitionSession('start',{hostname:location.hostname});
+  accountForm=intent.account;
+  $('#localLogin').hidden=!accountForm;
+  $('#tokenLogin').hidden=accountForm;
+  for(const input of [$('#username'),$('#password'),$('#token')]) {
+    input.disabled=input.id==='token' ? accountForm : !accountForm;
+    input.required=!input.disabled;
+  }
+  if(intent.command==='probe') await load();
 }
 $('#login').onsubmit=async event=>{
   event.preventDefault();
-  const button=$('#login button');
+  if(transitionSession('login').command!=='login') return;
+  sessionEpoch++;
+  const button=$('#login button[type="submit"]');
   button.disabled=true; button.textContent='Signing in…';
   try {
-    await api('login',localAccount ? {username:$('#username').value,password:$('#password').value} : {token:$('#token').value});
-    await load();
-  } catch(error) { $('#authError').textContent=error.message; $(localAccount?'#password':'#token').focus(); }
+    await api('login',accountForm ? {username:$('#username').value,password:$('#password').value} : {token:$('#token').value});
+    if(transitionSession('login-ok').command==='probe') await load();
+  } catch(error) { transitionSession('login-error',{reason:error.message}); }
   finally { $('#password').value=$('#token').value=''; button.disabled=false; button.textContent='Sign in'; }
 };
 $('#logout').onclick=async()=>{
+  if(transitionSession('logout').command!=='logout') return;
+  request++; controller?.abort();
   $('#logout').disabled=true;
-  try { await api('logout',{}); history.replaceState(null,'',location.pathname); signIn(); }
-  catch(error) { Hemo.toast('Sign out failed. '+error.message,true); }
+  try { await api('logout',{}); transitionSession('logout-ok'); }
+  catch(error) { transitionSession('logout-error',{reason:error.message}); }
   finally { $('#logout').disabled=false; }
 };
-function volumes(items) {
+function volumes(model) {
   const nav=$('#volumes'); nav.replaceChildren();
-  $('#summary').textContent=`${items.length} ${items.length===1?'volume':'volumes'}`;
-  for (const {name,total,free} of items) {
+  $('#summary').textContent=model.summary;
+  for (const {name,current,percent,free,total,meter_label,usage_text,free_text,total_text} of model.volumes) {
     const link=el('a'); link.href=url(name);
-    if (path.split('/')[0]===name) link.setAttribute('aria-current','location');
-    const known=total>0 && Number.isFinite(free) && free>=0 && free<=total;
-    const used=known ? Math.round((1-free/total)*100) : null;
-    const meter=el('progress'); meter.max=100; meter.value=used??0;
-    meter.setAttribute('aria-label',name+' used'); meter.hidden=!known;
-    const info=el('small',known ? size(free)+' free' : 'Usage unavailable');
-    if (known) info.append(el('span',' of '+size(total),'wide'));
-    link.append(icon('storage'),name,el('b',known ? used+'%' : '—'),meter,info);
+    if(current) link.setAttribute('aria-current','location');
+    const known=percent!==null;
+    const meter=el('progress'); meter.max=100; meter.value=percent??0;
+    meter.setAttribute('aria-label',meter_label); meter.hidden=!known;
+    const info=el('small',(known ? quantity(free) : '')+free_text);
+    if(total_text) info.append(el('span',total_text+quantity(total),'wide'));
+    link.append(icon('storage'),name,el('b',usage_text),meter,info);
     nav.append(link);
   }
 }
-function breadcrumbs() {
+function breadcrumbs(crumbs) {
   const bar=$('#crumbs'); bar.replaceChildren(icon('storage'));
-  const parts=path.split('/');
-  parts.forEach((part,index)=>{
+  crumbs.forEach(({name,path,current},index)=>{
     if(index) bar.append(' / ');
-    const a=el('a',part); a.href=url(parts.slice(0,index+1).join('/'));
-    if(index===parts.length-1) a.setAttribute('aria-current','location');
+    const a=el('a',name); a.href=url(path);
+    if(current) a.setAttribute('aria-current','location');
     bar.append(a);
   });
 }
@@ -181,63 +240,62 @@ function state(text,failed=false,detail='') {
   if(box.textContent===text+detail) return;
   box.replaceChildren(...(detail ? [el('strong',text),el('p',detail)] : [text]));
 }
-function searchMode(match,text,pattern) {
-  $('#fuzzy').checked=match;
+function searchMode({names,text,regex:pattern,placeholder}) {
+  $('#fuzzy').checked=names;
   $('#inside').checked=text;
   $('#regex').checked=pattern;
   $('#regex').parentNode.hidden=!text;
-  $('#query').placeholder=text ? 'Search text…' : 'Search names…';
+  $('#query').placeholder=placeholder;
 }
-function listing() {
-  const params=new URLSearchParams({path});
-  if(query) params.set('q',query);
-  if(regex) params.set('regex','1');
-  if(fuzzy) params.set('fuzzy','1');
-  return `${inside ? 'grep' : query ? 'search' : 'list'}?${params}`;
-}
-const fetchEntries=()=>api(listing(),null,controller.signal);
+const fetchEntries=()=>api(listRoute,null,controller.signal);
 function accept(data) {
-  entries=data.entries; limited=!!data.limited; truncated=data.incomplete??data.truncated; pending=!!data.pending; omitted=data.omitted||0;
-  skipped=inside ? data.skipped||0 : 0;
+  const {entries:rows,...facts}=data;
+  listStatus=client.listStatus({...facts,query:!!query,inside});
+  entries=rows;
 }
 // The server counts in short slices so it stays responsive. Ask until it is done.
 async function follow(id) {
   let failures=0;
-  while(pending && id===request) {
-    await new Promise(done=>setTimeout(done,document.hidden ? 2000 : 150));
-    if(id!==request) return;
-    if(busy || dialog.open) continue;
+  const poll = same_rows => client.poll({pending:listStatus.pending,current:id===request,hidden:document.hidden,paused:busy || dialog.open,failed:failures,same_rows});
+  for(let tick=poll(false);!tick.stop;tick=poll(false)) {
+    await new Promise(done=>setTimeout(done,tick.delay));
+    if(!poll(false).fetch) continue;
     let data;
     try { data=await fetchEntries(); failures=0; }
-    catch { if(++failures<5) continue; if(id===request) { pending=false; truncated=true; render(true); } return; }
+    catch { failures++; if(poll(false).exhausted) { listStatus=client.listStatus({omitted:listStatus.omitted,limited:listStatus.limited,skipped:listStatus.skipped,inside,truncated:true}); render(true); } continue; }
     if(id!==request) return;
     if(busy || dialog.open) continue;
     accept(data);
-    const rows=[...document.querySelectorAll('tbody tr')], next=filterEntries(), byPath=new Map(next.map(e=>[e.path,e]));
+    const model=projectListing('');
+    const rows=[...document.querySelectorAll('tbody tr')], next=model.visible.map(i=>entries[i]);
+    const byPath=new Map(next.map((e,i)=>[e.path,model.rows[i].amount]));
     // Rows stay in place while counting, unless something appeared or vanished.
-    if(!pending || rows.length!==next.length || rows.some(r=>!byPath.has(r.dataset.path))) {
+    const sameRows=rows.length===next.length && rows.every(r=>byPath.has(r.dataset.path));
+    if(poll(sameRows).redraw) {
       render(true);
     } else {
       visibleEntries=next;
-      for(const r of rows) [r.cells[4].textContent,r.cells[4].title]=amount(byPath.get(r.dataset.path));
+      for(const r of rows) {
+        const amount=byPath.get(r.dataset.path);
+        r.cells[4].textContent=quantity(amount); r.cells[4].title=amount.title;
+      }
       updateSelection();
-      footer();
+      footer(model);
     }
   }
 }
 async function load(message='', folders=[]) {
-  if(busy) return;
+  if(busy || !clientReady() || transitionSession('browse').command!=='browse') return;
   controller?.abort(); controller=new AbortController();
   const id=++request;
   const params=new URLSearchParams(location.hash.slice(1));
   const next=params.get('path')||'', q=params.get('q')||'';
-  const text=!!q && params.get('mode')==='text', pattern=text && params.get('regex')==='1';
-  const match=!!q && !text && params.get('fuzzy')==='1';
-  const changed=next!==path || q!==query || match!==fuzzy || text!==inside || pattern!==regex;
-  searchMode(match,text,pattern);
-  if(changed) { selected.clear(); resetFilters(); showFilters(false); $('#query').value=q; window.scrollTo(0,0); }
+  const intentInput={path:next,query:q,match_names:params.get('fuzzy')==='1',match_text:params.get('mode')==='text',regex:params.get('regex')==='1'};
+  const intent=client.navigate({...intentInput,old_path:path,old_query:query,old_names:fuzzy,old_text:inside,old_regex:regex});
+  searchMode(client.controls({...intent,event:'mode'}));
+  if(intent.changing) { storeSelection(selection('clear',[])); resetFilters(); showFilters(false); $('#query').value=q; window.scrollTo(0,0); }
   viewer.close();
-  if(dialog.open) dialog.close();
+  if(dialog.open) editEvent('abandon');
   $('#connection').hidden=false;
   Hemo.status($('#connection'),'connecting');
   for(const button of document.querySelectorAll('[data-sort]')) button.disabled=true;
@@ -245,71 +303,67 @@ async function load(message='', folders=[]) {
   showEmptyReset(false);
   $('#stats').hidden=$('#actions').hidden=$('#context').hidden=$('#refine').hidden=true;
   $('#files table').hidden=false;
-  entries=visibleEntries=[]; $('tbody').replaceChildren(); state(text?'Searching inside files…':q?'Searching…':'Loading files…'); notice(message,folders);
+  entries=visibleEntries=[]; $('tbody').replaceChildren(); state(intent.working); notice(message,folders);
   try {
     const result=await api('volumes',null,controller.signal);
     if(id!==request) return;
-    $('#login').hidden=true;
-    $('#search').hidden=$('#refresh').hidden=$('#workspace').hidden=false;
-    $('#logout').hidden=!!result.open;
-    path=next || result.volumes[0]?.name || ''; query=q; fuzzy=ranked=match; inside=text; regex=pattern;
-    volumes(result.volumes); breadcrumbs();
-    if(!path) throw new Error('No volumes available.');
-    if(!next) history.replaceState(null,'',url(path,query,fuzzy,inside,regex));
-    $('#context').hidden=!query; $('#matches').textContent=`${inside ? 'Text results' : fuzzy ? 'Fuzzy results' : 'Results'} for “${query}”`;
+    transitionSession('volumes',{open:result.open});
+    const places=client.places({volumes:result.volumes,path:next,query:q});
+    path=places.path; query=q; fuzzy=ranked=intent.names; inside=intent.text; regex=intent.regex;
+    volumes(places); breadcrumbs(places.crumbs);
+    if(places.error) throw new Error(places.error);
+    const resolved=next ? intent : client.navigate({...intentInput,path});
+    if(!next) history.replaceState(null,'',fragment(resolved));
+    listRoute=`${resolved.route}?${new URLSearchParams(resolved.params)}`;
+    $('#context').hidden=!query; $('#matches').textContent=resolved.title;
+    state(resolved.working);
     const data=await fetchEntries();
     if(id!==request) return;
     accept(data);
     for(const button of document.querySelectorAll('[data-sort]')) button.disabled=false;
-    $('#mkdir').disabled=$('#upload').disabled=!!query || !data.writable;
+    $('#mkdir').disabled=$('#upload').disabled=!listStatus.create;
     $('#refine').hidden=false;
     render();
     Hemo.status($('#connection'),'live');
-    if(pending) follow(id);
+    if(listStatus.pending) follow(id);
   } catch(error) {
     if(id!==request) return;
-    Hemo.status($('#connection'),'offline');
-    state(error.message+' Refresh to retry.',true);
-    if($('#workspace').hidden) signIn(error.message+' Try signing in again.');
+    transitionSession('failed',{reason:error.message});
   }
 }
-const imageFile=/\.(png|jpe?g|webp|gif|bmp|svg)$/i;
-const archiveFile=/\.(zip|tar|tgz|txz|tar\.(gz|xz|zst|lz4))$/i;
-function textFile(file) {
-  return !imageFile.test(file) && !archiveFile.test(file) &&
-    !/\.(pdf|mp[34]|mkv|avi|ogg|flac|wav|mov|webm|heic|avif|tiff?|ico|bin|exe|so|db|sqlite|docx?|xlsx?|pptx?|7z|rar|gz|xz|zst|lz4)$/i.test(file);
+const selection = (event,rows=visibleEntries,target='',checked=false) => client.selection({event,target,checked,selected:[...selected],rows:rows.map(({path,dir,writable})=>({path,dir,writable}))});
+function storeSelection(view) {
+  selected.clear(); for(const path of view.paths) selected.add(path);
 }
-function updateSelection() {
-  const n=selected.size;
-  $('#actions').hidden=!n; $('#count').textContent=`${n} selected`;
-  $('#rename').disabled=n!==1;
-  const includesFolder=visibleEntries.some(e=>selected.has(e.path) && e.dir);
-  const one=n===1 && !includesFolder ? [...selected][0] : '';
-  $('#preview').hidden=!one || !(imageFile.test(one) || textFile(one) || /\.pdf$/i.test(one));
-  $('#inspect').hidden=!archiveFile.test(one);
-  $('#checksum').hidden=!one;
-  $('#compare').hidden=n!==2 || includesFolder || ![...selected].every(textFile);
-  $('#zip').disabled=$('#tar').disabled=includesFolder || n>64;
+function updateSelection(view=selection()) {
+  $('#actions').hidden=!view.paths.length; $('#count').textContent=view.label;
+  $('#rename').disabled=!view.rename;
+  $('#preview').hidden=!view.preview;
+  $('#preview').dataset.route=view.preview;
+  $('#inspect').hidden=!view.inspect;
+  $('#checksum').hidden=!view.checksum;
+  $('#compare').hidden=!view.compare;
+  $('#zip').disabled=$('#tar').disabled=!view.pack;
   $('#copy').disabled=false;
-  $('#all').indeterminate=n>0 && n<visibleEntries.length;
-  $('#all').checked=n>0 && n===visibleEntries.length;
-  $('#all').disabled=!visibleEntries.length;
-  const locked=visibleEntries.some(e=>selected.has(e.path) && !e.writable);
-  $('#move').disabled=$('#delete').disabled=locked;
-  if(locked) { $('#rename').disabled=true; $('#count').textContent+=' · Read-only'; }
+  $('#all').indeterminate=view.mixed;
+  $('#all').checked=view.checked;
+  $('#all').disabled=view.empty;
+  $('#move').disabled=$('#delete').disabled=view.locked;
 }
 const viewer=$('#viewer'), viewBody=$('#viewBody'), viewStatus=$('#viewStatus');
 let viewing=0, memberFilter, viewRequest;
 function clearViewer() {
   viewRequest?.abort();
+  viewRequest=undefined;
   memberFilter?.destroy();
   memberFilter=undefined;
   viewBody.replaceChildren();
 }
 viewer.addEventListener('keydown',event=>{
-  if(!memberFilter || event.isComposing) return;
+  if(!memberFilter) return;
   const input=$('#memberSearch input');
-  if((event.key==='/' && event.target!==input) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase()==='k')) {
+  if(client.viewerPlan({event:'key',key:event.key.toLowerCase(),composing:event.isComposing,
+    modifier:event.ctrlKey||event.metaKey,in_filter:event.target===input}).focus_filter) {
     event.preventDefault(); input.focus(); input.select();
   }
 });
@@ -319,236 +373,300 @@ viewer.onclose=()=>{
   $('#viewName').textContent=viewStatus.textContent='';
   clearViewer();
 };
-function openViewer(title) {
-  $('#viewName').textContent=title;
-  viewStatus.textContent='Loading…';
+function openViewer(plan) {
   clearViewer();
-  viewRequest=new AbortController();
-  viewer.showModal();
-  return ++viewing;
+  const request={id:++viewing, controller:new AbortController()};
+  viewRequest=request.controller;
+  $('#viewName').textContent=plan.title;
+  viewStatus.textContent=plan.status;
+  if(!viewer.open) viewer.showModal();
+  return request;
 }
-async function viewerGet(route,file,other) {
-  const query=new URLSearchParams({path:file});
-  if(other) query.set('other',other);
-  const {signal}=viewRequest;
+function viewerCurrent({id,controller}) {
+  return id===viewing && viewer.open && !controller.signal.aborted;
+}
+function retryWait(ms,signal) {
+  return new Promise((resolve,reject)=>{
+    if(signal.aborted) return reject(signal.reason);
+    const abort=()=>{ clearTimeout(timer); reject(signal.reason); };
+    const timer=setTimeout(()=>{ signal.removeEventListener('abort',abort); resolve(); },ms);
+    signal.addEventListener('abort',abort,{once:true});
+  });
+}
+function imageData(blob,signal) {
+  signal.throwIfAborted();
+  if(blob.type!=='image/png' || blob.size>16*1024*1024) throw Error('Cannot display image.');
+  // CSP permits data: images, not blob: images. Abort the read with the viewer.
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader(), abort=()=>reader.abort();
+    signal.addEventListener('abort',abort,{once:true});
+    reader.onloadend=()=>signal.removeEventListener('abort',abort);
+    reader.onload=()=>resolve(reader.result);
+    reader.onerror=()=>reject(reader.error);
+    reader.onabort=()=>reject(signal.reason);
+    reader.readAsDataURL(blob);
+  });
+}
+async function viewerGet(plan,request) {
+  const query=new URLSearchParams(plan.params), {signal}=request.controller;
   for(let retry=0;;retry++) {
-    const res=await fetch(`/api/${route}?${query}`,{signal,cache:'no-store',redirect:'error'});
-    if(res.status===503 && retry<3) {
-      await res.body.cancel();
-      await new Promise(resolve=>setTimeout(resolve,150*(retry+1)));
+    const res=await fetch(`/api/${plan.route}?${query}`,{signal,cache:'no-store',redirect:'error'});
+    const intent=client.viewerResponse({status:res.status,ok:res.ok,route:plan.route,retry});
+    if(intent.delay) {
+      await res.body?.cancel();
+      await retryWait(intent.delay,signal);
       continue;
     }
-    if(res.status===401) signIn('Your session expired. Sign in again.');
+    if(intent.expired && viewerCurrent(request)) signIn('Your session expired. Sign in again.');
     if(!res.ok) throw new Error((await res.json()).error || 'Preview unavailable');
-    if(route!=='preview') return res.json();
-    // data: images are permitted by the existing CSP; blob: images are not.
-    const blob=await res.blob();
-    return new Promise((resolve,reject)=>{
-      const reader=new FileReader();
-      reader.onload=()=>resolve(reader.result);
-      reader.onerror=()=>reject(reader.error);
-      reader.readAsDataURL(blob);
-    });
+    return intent.binary ? imageData(await res.blob(),signal) : res.json();
   }
 }
+// Keep the browser's reconstruction check independent of both server and WASM.
+const markdownTags=new Set('p b i strong em del ul ol li pre code br hr h1 h2 h3 h4 h5 h6 blockquote table thead tbody tr th td a'.split(' '));
+const headingTag=/^h[1-6]$/;
+const unicodeWord=/[\p{L}\p{N}\p{M}]/u, unicodeSpace=/\s/u;
+function headingFacts(node) {
+  // Browser Unicode tables (including contextual lowercase and JS whitespace).
+  const lower=node.textContent.trim().toLowerCase();
+  let categories='';
+  for(const c of lower) categories+=unicodeWord.test(c) ? 'w' : unicodeSpace.test(c) ? 's' : '.';
+  return {lower,categories};
+}
 function markdown(html) {
-  const article=el('article');
-  const allowed=new Set('p b i strong em del ul ol li pre code br hr h1 h2 h3 h4 h5 h6 blockquote table thead tbody tr th td a'.split(' '));
-  function copy(parent,source,depth) {
+  if(typeof html!=='string' || html.length>8*1024*1024) throw Error('Markdown preview is too large.');
+  // Template contents are inert, including resource loads on discarded nodes.
+  const parsed=document.createElement('template');
+  parsed.innerHTML=html;
+  const article=el('article'), sources=[], headings=[], jumps=[];
+  function collect(source,parent,depth) {
     for(const node of source.childNodes) {
-      if(node.nodeType===Node.TEXT_NODE) parent.append(document.createTextNode(node.textContent));
-      else if(allowed.has(node.localName)) {
-        const href=node.localName==='a' ? node.getAttribute('href') : null;
-        const local=href?.startsWith('#');
-        const child=el(local ? 'button' : node.localName);
-        if(local) {
-          child.type='button'; child.className='section-jump';
-          child.dataset.fragment=href.slice(1);
-        } else if(href && /^(https?:\/\/|mailto:)/i.test(href)) {
-          child.href=href; child.rel='noopener noreferrer'; child.target='_blank';
-        }
-        if(depth<64) copy(child,node,depth+1); else child.textContent=node.textContent;
-        parent.append(child);
-      }
+      if(node.nodeType!==Node.TEXT_NODE && (node.namespaceURI!=='http://www.w3.org/1999/xhtml' || !markdownTags.has(node.localName))) continue;
+      if(sources.length>=100000) throw Error('Markdown preview is too complex.');
+      const index=sources.length, tag=node.localName||'';
+      sources.push({node,parent,tag,depth,href:tag==='a' ? node.getAttribute('href')||'' : '',dest:null});
+      if(tag && depth<64) collect(node,index,depth+1);
     }
   }
-  copy(article,new DOMParser().parseFromString(html,'text/html').body,0);
-  // Preview fragments are not application routes. Only target headings in this article.
-  const headings=new Map();
-  for(const heading of article.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
-    const base=heading.textContent.trim().toLowerCase().replace(/[^\p{L}\p{N}\p{M}\s_-]/gu,'').replace(/\s/g,'-');
-    let slug=base;
-    for(let n=1;headings.has(slug);n++) slug=`${base}-${n}`;
-    heading.tabIndex=-1;
-    headings.set(slug,heading);
+  collect(parsed.content,-1,0);
+  for(let start=0;start<sources.length;start+=512) {
+    const batch=sources.slice(start,start+512);
+    const plans=client.markupNodes(batch.map(({tag,href,depth})=>({tag,href,depth})));
+    for(const [i,source] of batch.entries()) {
+      const {node,tag,href,depth}=source, plan=plans[i];
+      const parent=source.parent===-1 ? article : sources[source.parent].dest;
+      if(!parent) continue;
+      if(!tag) { parent.append(document.createTextNode(node.textContent)); continue; }
+      if(plan.tag!==tag || !markdownTags.has(tag) || node.namespaceURI!=='http://www.w3.org/1999/xhtml') continue;
+      const local=tag==='a' && plan.link==='local' && href.startsWith('#');
+      const child=el(local ? 'button' : tag);
+      if(local) {
+        child.type='button'; child.className='section-jump';
+        let fragment='';
+        try { fragment=decodeURIComponent(href.slice(1)); } catch { /* inert */ }
+        jumps.push({child,fragment,decodable:fragment!=='' || href==='#'});
+      } else if(tag==='a' && plan.link==='external' && /^(https?:\/\/|mailto:)/i.test(href)) {
+        child.href=href; child.rel='noopener noreferrer'; child.target='_blank';
+      }
+      if(plan.heading && headingTag.test(tag)) { child.tabIndex=-1; headings.push(child); }
+      if(plan.leaf || depth>=64) child.textContent=node.textContent;
+      else source.dest=child;
+      parent.append(child);
+    }
   }
-  for(const link of article.querySelectorAll('.section-jump')) {
-    const raw=link.dataset.fragment;
-    let fragment=raw;
-    try { fragment=decodeURIComponent(raw); } catch { /* malformed fragments are inert */ }
-    const heading=headings.get(fragment);
-    if(!heading) { link.replaceWith(...link.childNodes); continue; }
-    link.onclick=()=>{
-      heading.focus({preventScroll:true});
-      heading.scrollIntoView({block:'start'});
-    };
+  if(jumps.length) {
+    const targets=client.headingTargets({headings:headings.map(headingFacts),fragments:jumps.map(v=>v.fragment)});
+    for(const [i,{child,decodable}] of jumps.entries()) {
+      const heading=decodable ? headings[targets[i]-1] : undefined;
+      if(!heading || !article.contains(heading)) { child.replaceWith(...child.childNodes); continue; }
+      child.onclick=()=>{
+        heading.focus({preventScroll:true}); heading.scrollIntoView({block:'start'});
+      };
+    }
   }
   viewBody.append(article);
 }
-function showResult(route,result,file,id) {
-  const cut=result.truncated ? ' · Truncated' : '';
-  if(route==='preview') {
-    const img=el('img'); img.alt=file;
-    img.onload=()=>{ if(id===viewing) viewStatus.textContent=`${img.naturalWidth} × ${img.naturalHeight} pixels`; };
-    img.onerror=()=>{ if(id===viewing) viewStatus.textContent='Cannot display image.'; };
-    img.src=result; viewBody.append(img);
-  } else if(route==='checksum') {
-    viewStatus.textContent=`SHA-256 · ${size(result.size)}`;
-    const digest=el('pre',result.sha256,'digest'), button=el('button','Copy');
-    button.onclick=async()=>{
-      try { await navigator.clipboard.writeText(result.sha256); Hemo.toast('Copied'); }
-      catch {
-        const range=document.createRange(); range.selectNodeContents(digest);
-        const selection=getSelection(); selection.removeAllRanges(); selection.addRange(range);
-        if(document.execCommand('copy')) Hemo.toast('Copied');
-        else button.textContent='Select and copy manually';
-      }
-    };
-    viewBody.append(digest,button);
-  } else if(result.kind==='markdown') {
-    viewStatus.textContent='Markdown'; markdown(result.html);
-  } else if(result.kind==='table') {
-    viewStatus.textContent=`${result.rows.length} rows${cut}`;
-    const table=el('table');
-    for(const row of result.rows) {
-      const tr=el('tr');
-      for(const value of row) tr.append(el('td',value));
-      table.append(tr);
+function showResult(route,result,file,request) {
+  const plan=client.viewerPlan({event:'result',route,kind:result.kind,count:result.entries?.length ?? result.rows?.length ?? result.lines?.length,
+    truncated:result.truncated,same:result.same,language:result.language,pages:result.pages,
+    directories:result.entries?.map(entry=>entry.dir),size_label:route==='checksum' ? size(result.size) : ''});
+  viewStatus.textContent=plan.status;
+  switch(plan.mode) {
+    case 'image': {
+      const img=el('img'); img.alt=file;
+      img.onload=()=>{ if(viewerCurrent(request)) viewStatus.textContent=client.viewerPlan({event:'image',width:img.naturalWidth,height:img.naturalHeight}).status; };
+      img.onerror=()=>{ if(viewerCurrent(request)) viewStatus.textContent=client.viewerPlan({event:'image_error'}).status; };
+      img.src=result; viewBody.append(img);
+      break;
     }
-    viewBody.append(table);
-  } else {
-    const code=el('pre','','source');
-    if(route==='diff') {
-      viewStatus.textContent=(result.same ? 'Identical text' : 'Changes')+cut;
-      for(const hunk of result.hunks) {
-        code.append(el('code',hunk.header,'Info'));
-        for(const [op,text] of hunk.lines) code.append(el('code',op+text,op==='+'?'Addition':op==='-'?'Deletion':''));
+    case 'checksum': {
+      const digest=el('pre',result.sha256,'digest'), button=el('button','Copy');
+      button.onclick=async()=>{
+        try { await navigator.clipboard.writeText(result.sha256); if(viewerCurrent(request)) Hemo.toast('Copied'); }
+        catch {
+          if(!viewerCurrent(request)) return;
+          const range=document.createRange(); range.selectNodeContents(digest);
+          const selection=getSelection(); selection.removeAllRanges(); selection.addRange(range);
+          if(document.execCommand('copy')) Hemo.toast('Copied');
+          else button.textContent='Select and copy manually';
+        }
+      };
+      viewBody.append(digest,button);
+      break;
+    }
+    case 'markdown': markdown(result.html); break;
+    case 'table': {
+      const table=el('table');
+      for(const row of result.rows) {
+        const tr=el('tr');
+        for(const value of row) tr.append(el('td',value));
+        table.append(tr);
       }
-    } else {
-      const label=result.pages ? `PDF · ${result.pages} page${result.pages===1?'':'s'}` : result.language;
-      viewStatus.textContent=`${label} · ${result.lines.length} line${result.lines.length===1?'':'s'}${cut}`;
+      viewBody.append(table);
+      break;
+    }
+    case 'archive': {
+      for(const [i,entry] of result.entries.entries()) {
+        const line=el('div'); line.dataset.hcName=entry.path;
+        line.append(el('bdi',entry.path),el('span',plan.members[i]||size(entry.size)));
+        viewBody.append(line);
+      }
+      if(plan.filter) {
+        memberFilter=mountSearch($('#memberSearch'),viewBody,plan.filter);
+        $('#memberSearch input').addEventListener('input',()=>{viewBody.scrollTop=0;});
+      }
+      break;
+    }
+    case 'diff': {
+      const code=el('pre','','source');
+      const classes=client.sourceClasses(['Info','+','-',' ']);
+      const tone=new Map([['+',classes[1]],['-',classes[2]],[' ',classes[3]]]);
+      for(const hunk of result.hunks) {
+        code.append(el('code',hunk.header,classes[0]));
+        for(const [op,text] of hunk.lines) code.append(el('code',op+text,tone.get(op)));
+      }
+      viewBody.append(code);
+      break;
+    }
+    case 'source': {
+      const code=el('pre','','source');
+      const labels=[...new Set(result.lines.flatMap(line=>line.map(([tone])=>tone)))];
+      const classes=client.sourceClasses(labels), classOf=new Map(labels.map((label,i)=>[label,classes[i]]));
       for(const runs of result.lines) {
         const line=el('code','','numbered');
-        for(const [tone,text] of runs) line.append(el('span',text,tone));
+        for(const [tone,text] of runs) line.append(el('span',text,classOf.get(tone)));
         code.append(line);
       }
+      viewBody.append(code);
+      break;
     }
-    viewBody.append(code);
+    default: throw Error('Preview unavailable');
   }
 }
 async function showFile(route) {
-  const [file,other]=selected, id=openViewer(other ? `${file} → ${other}` : file);
+  const paths=[...selected], [file,other]=paths;
+  const plan=client.viewerPlan({event:'start',route,file,other,paths});
+  if(!plan.mode) return;
+  const request=openViewer(plan);
   try {
-    const result=await viewerGet(route,file,other);
-    if(id===viewing && viewer.open) showResult(route,result,file,id);
-  } catch(error) { if(id===viewing) viewStatus.textContent=error.message; }
+    if(plan.mode==='pack') {
+      const blob=await api(plan.route,{format:plan.format,paths:plan.paths},request.controller.signal);
+      if(!viewerCurrent(request)) return;
+      const href=URL.createObjectURL(blob), link=el('a');
+      try { link.href=href; link.download=plan.download; link.click(); }
+      finally { setTimeout(()=>URL.revokeObjectURL(href),plan.revoke_ms); }
+      viewer.close();
+    } else {
+      const result=await viewerGet(plan,request);
+      if(viewerCurrent(request)) showResult(plan.route,result,file,request);
+    }
+  } catch(error) { if(viewerCurrent(request)) viewStatus.textContent=error.message; }
 }
-$('#preview').onclick=()=>showFile(imageFile.test([...selected][0])?'preview':'view');
-$('#checksum').onclick=()=>showFile('checksum');
-$('#compare').onclick=()=>showFile('diff');
-$('#inspect').onclick=async()=>{
-  const [file]=selected, id=openViewer(file);
-  try {
-    const result=await viewerGet('inspect',file);
-    if(id!==viewing || !viewer.open) return;
-    viewStatus.textContent=result.entries.length ? 'Archive contents · Read only' : 'Empty archive';
-    for(const entry of result.entries) {
-      const line=el('div');
-      line.dataset.hcName=entry.path;
-      line.append(el('bdi',entry.path),el('span',entry.dir?'Folder':size(entry.size)));
-      viewBody.append(line);
-    }
-    if(result.entries.length) {
-      memberFilter=mountSearch($('#memberSearch'),viewBody,'Filter archive members');
-      $('#memberSearch input').addEventListener('input',()=>{viewBody.scrollTop=0;});
-    }
-  } catch(error) { if(id===viewing) viewStatus.textContent=error.message; }
-};
-for(const format of ['zip','tar']) $('#'+format).onclick=async()=>{
-  const id=openViewer('Download '+format.toUpperCase());
-  viewStatus.textContent='Packing files…';
-  try {
-    const blob=await api('archive',{format,paths:[...selected]});
-    if(id!==viewing || !viewer.open) return;
-    const link=el('a'); link.href=URL.createObjectURL(blob); link.download='selection.'+format;
-    link.click(); setTimeout(()=>URL.revokeObjectURL(link.href),10000);
-    viewer.close();
-  } catch(error) { if(id===viewing) viewStatus.textContent=error.message; }
-};
+$('#preview').onclick=()=>showFile($('#preview').dataset.route);
+for(const route of ['checksum','diff','inspect','zip','tar']) $('#'+(route==='diff'?'compare':route)).onclick=()=>showFile(route);
 function excerpts(cell,entry) {
-  for(const {line,text,start,end} of entry.matches) {
-    const chars=Array.from(text), snippet=el('div','','snippet');
-    const code=el('code',chars.slice(0,start).join(''));
-    code.append(el('mark',chars.slice(start,end).join('')),chars.slice(end).join(''));
-    snippet.append(el('span',String(line)),code);
+  const plan=client.excerptPlan({matches:entry.matches,more:entry.more});
+  for(const [line,before,mark,after] of plan.lines) {
+    const snippet=el('div','','snippet'), code=el('code',before);
+    code.append(el('mark',mark),after);
+    snippet.append(el('span',line),code);
     cell.append(snippet);
   }
-  if(entry.more) cell.append(el('small','More matching lines…'));
+  if(plan.more) cell.append(el('small',plan.more));
 }
-function row(entry) {
+function row(entry,type,date,view) {
   const tr=el('tr'), check=el('input'), label=el('label');
   check.type='checkbox'; check.checked=selected.has(entry.path);
   check.setAttribute('aria-label','Select '+entry.path);
   tr.classList.toggle('selected',check.checked);
   check.onchange=()=>{
-    if(check.checked) selected.add(entry.path); else selected.delete(entry.path);
-    tr.classList.toggle('selected',check.checked); updateSelection();
+    const next=selection('row',visibleEntries,entry.path,check.checked);
+    storeSelection(next);
+    check.checked=selected.has(entry.path);
+    tr.classList.toggle('selected',check.checked); updateSelection(next);
   };
   label.append(check);
-  const type=kind(entry), name=el('a','','name '+type), title=el('span');
-  const date=Number.isFinite(entry.modified) ? dates.format(entry.modified*1000) : '—';
+  const name=el('a','','name '+type), title=el('span');
   title.append(el('bdi',entry.name));
-  if(query) title.append(el('small',parent(entry.path)));
-  if(!entry.writable) title.append(el('small','Read-only'));
+  if(view.parent) title.append(el('small',view.parent));
+  if(view.read_only) title.append(el('small',view.read_only));
   title.append(el('small',date,'compact'));
   name.title=entry.path; name.append(icon(type),title);
   let action;
   if(entry.dir) {
     name.href=url(entry.path); action=el('a','','link'); action.href=name.href;
-    action.append(icon('go')); Hemo.label(action,'Open '+entry.name);
+    action.append(icon('go')); Hemo.label(action,view.action_label);
   } else {
     name.href='/api/download?path='+encodeURIComponent(entry.path); name.download=entry.name;
     action=el('a','','link'); action.href=name.href; action.download=entry.name;
-    action.append(icon('download')); Hemo.label(action,'Download '+entry.name);
+    action.append(icon('download')); Hemo.label(action,view.action_label);
     name.setAttribute('aria-label',action.title);
   }
-  for(const value of [label,name,type[0].toUpperCase()+type.slice(1),date,amount(entry)[0],action]) {
+  for(const value of [label,name,view.kind_label,date,quantity(view.amount),action]) {
     const cell=el('td'); cell.append(value); tr.append(cell);
   }
-  tr.cells[4].title=amount(entry)[1];
+  tr.cells[4].title=view.amount.title;
   tr.dataset.path=entry.path;
   if(entry.matches) excerpts(tr.cells[1],entry);
+  renderedEntries.set(tr,entry);
   return tr;
 }
-function render(restoreFocus=false) {
+function render(restoreFocus=false,reorderOnly=false) {
   const focus=restoreFocus ? document.activeElement : null;
   const focusedRow=focus?.closest('tbody tr');
   const spot=focusedRow ? [...focusedRow.querySelectorAll('a,input')].indexOf(focus) : -1;
+  const control=client.controls({sort,reverse,ranked});
   for(const button of document.querySelectorAll('[data-sort]')) {
     button.parentNode.removeAttribute('aria-sort');
-    if(!ranked && button.dataset.sort===sort) button.parentNode.setAttribute('aria-sort',direction===1?'ascending':'descending');
+    if(control.aria_sort && button.dataset.sort===control.sort) button.parentNode.setAttribute('aria-sort',control.aria_sort);
   }
-  if(!ranked) entries.sort((a,b)=>{
-    if(a.dir!==b.dir) return a.dir ? -1 : 1;
-    if(a[sort]==null || b[sort]==null) return Number(a[sort]==null)-Number(b[sort]==null);
-    return direction*(sort==='name' ? collator.compare(a.name,b.name) : a[sort]-b[sort]);
-  });
-  visibleEntries=filterEntries();
-  const visible=new Set(visibleEntries.map(e=>e.path));
-  for(const p of selected) if(!visible.has(p)) selected.delete(p);
-  $('tbody').replaceChildren(...visibleEntries.map(row));
+  const model=projectListing(ranked?'':sort), snapshot=entries;
+  entries=model.order.map(i=>snapshot[i]);
+  visibleEntries=model.visible.map(i=>snapshot[i]);
+  const kept=new Set(model.kept.map(i=>snapshot[i].path));
+  for(const p of selected) if(!kept.has(p)) selected.delete(p);
+  const body=$('tbody');
+  // A sort normally changes only order, not the row snapshot. Keep the live
+  // controls and their accessibility nodes rather than rebuilding the table.
+  const existing=reorderOnly && new Map([...body.rows].map(tr=>[renderedEntries.get(tr),tr]));
+  if(existing && existing.size===visibleEntries.length && visibleEntries.every(entry=>existing.has(entry))) {
+    let next=body.firstElementChild;
+    for(const entry of visibleEntries) {
+      const tr=existing.get(entry);
+      if(tr===next) next=next.nextElementSibling;
+      else if(body.moveBefore) body.moveBefore(tr,next);
+      else body.insertBefore(tr,next);
+    }
+  } else {
+    const dateLabels=new Map();
+    body.replaceChildren(...model.visible.map((i,at)=>{
+      const entry=snapshot[i], t=entry.modified;
+      if(!dateLabels.has(t)) dateLabels.set(t,Number.isFinite(t) ? dates.format(t*1000) : '—');
+      return row(entry,model.kinds[i],dateLabels.get(t),model.rows[at]);
+    }));
+  }
   updateSelection();
-  footer();
+  footer(model);
   if(focusedRow) {
     const next=[...$('tbody').rows].find(r=>r.dataset.path===focusedRow.dataset.path)?.querySelectorAll('a,input')[spot];
     (next || filterToggle).focus();
@@ -556,196 +674,183 @@ function render(restoreFocus=false) {
     ($('#all').disabled ? filterToggle : $('#all')).focus();
   }
 }
-function footer() {
-  const hidden=omitted ? `${omitted} protected or linked item${omitted===1?'':'s'} not shown` : '';
-  const active=filters.filter(control=>control.value).length, n=visibleEntries.length;
-  const empty=!!active && !n;
-  $('#filterCount').hidden=!active;
-  $('#filterCount').textContent=active ? ` ${active}` : '';
-  const summary=active ? `${counts.format(n)} of ${counts.format(entries.length)} returned` : `${counts.format(n)} ${n===1?'item':'items'}`;
+function footer(model) {
+  const {active,empty,warnings,filtered,refine_tail,hide_reset,totals,skipped_tail}=model;
+  $('#filterCount').hidden=!filtered;
+  $('#filterCount').textContent=filtered ? ` ${active}` : '';
+  const n=counts.format(model.visible.length);
+  const summary=filtered ? `${n} of ${counts.format(entries.length)} ${refine_tail}` : `${n} ${refine_tail}`;
   if($('#refineSummary').textContent!==summary) $('#refineSummary').textContent=summary;
   showEmptyReset(empty);
   if(empty && document.activeElement===$('#resetFilters')) $('#resetEmpty').focus();
-  $('#resetFilters').hidden=!active || empty;
+  $('#resetFilters').hidden=hide_reset;
   $('#files table').hidden=empty;
-  if(empty && entries.length) {
-    state('No items match these filters',false,pending ? 'More items may appear as results update. You can also clear the filters.' :
-      'Clear the filters to see all items returned here.');
-  } else {
-    state(n ? '' : pending ? (query ? 'Searching…' : 'Loading files…') : inside ? 'No matches in searched files' : query ? 'No matching names. Try another search.' : hidden ? `Nothing to show here. ${hidden}.` : 'This folder is empty.');
-  }
-  const folders=visibleEntries.filter(e=>e.dir).length, files=n-folders;
+  state(model.state,false,model.detail);
   $('#stats').hidden=false;
-  const details=[];
-  if(limited) details.push('Showing up to 1,000 items. Sorting applies only to the displayed items. Filters can only refine returned items. Narrow your search or open a smaller folder.');
-  if(pending) details.push(query ? 'Searching…' : 'Counting folder sizes…');
-  else if(inside && truncated) details.push('Search limit reached. Try a smaller folder.');
-  else if(query && truncated) details.push('Some folders were skipped or changed');
-  else if(truncated) details.push('Some items could not be read');
-  if(hidden) details.push(hidden);
-  if(skipped) details.push(`${counts.format(skipped)} ${skipped===1?'entry':'entries'} skipped.`);
-  if(filters[2].value) details.push('Incomplete or unknown sizes excluded.');
-  $('#stats').replaceChildren(el('span',`${folders} folder${folders===1?'':'s'} · ${files} file${files===1?'':'s'}`),
-    el('span',details.join(' · ') || 'Hidden files included'));
+  const notes=[...warnings];
+  if(skipped_tail) notes.push(`${counts.format(listStatus.skipped)} ${skipped_tail}`);
+  $('#stats').replaceChildren(el('span',totals),
+    el('span',notes.join(' ') || 'Hidden files included'));
 }
 filterToggle.onclick=()=>showFilters(filterPanel.hidden);
 for(const control of filters) control.onchange=()=>render();
 $('#resetFilters').onclick=$('#resetEmpty').onclick=()=>{ filterToggle.focus(); resetFilters(); render(); };
 for(const b of document.querySelectorAll('[data-sort]')) b.onclick=()=>{
-  direction=!ranked && sort===b.dataset.sort ? -direction : 1; ranked=false; sort=b.dataset.sort; render();
+  ({sort,reverse,ranked}=client.controls({event:'sort',target:b.dataset.sort,sort,reverse,ranked})); render(false,true);
 };
-$('#all').onchange=()=>{
-  selected.clear(); if($('#all').checked) visibleEntries.forEach(e=>selected.add(e.path)); render();
-};
-$('#invert').onclick=()=>{
-  selected.clear();
-  for(const tr of $('tbody').rows) {
+function selectVisible(event) {
+  const rows=[...$('tbody').rows], byPath=new Map(visibleEntries.map(entry=>[entry.path,entry]));
+  // A progress poll can change snapshot order without moving the DOM rows.
+  const view=selection(event,rows.map(tr=>byPath.get(tr.dataset.path))); storeSelection(view);
+  for(const tr of rows) {
     const check=tr.cells[0].querySelector('input');
-    check.checked=!check.checked;
-    if(check.checked) selected.add(tr.dataset.path);
+    check.checked=selected.has(tr.dataset.path);
     tr.classList.toggle('selected',check.checked);
   }
-  updateSelection();
-  if(!selected.size) $('#all').focus();
-};
-$('#clear').onclick=()=>{ selected.clear(); render(); $('#all').focus(); };
-$('#refresh').onclick=()=>load();
+  updateSelection(view);
+  if(view.focus_all) $('#all').focus();
+}
+$('#all').onchange=()=>selectVisible($('#all').checked?'all':'clear');
+$('#invert').onclick=()=>selectVisible('invert');
+$('#clear').onclick=()=>selectVisible('clear');
+$('#refresh').onclick=()=>clientReady() ? load() : boot();
 $('#search').onsubmit=event=>{
-  event.preventDefault(); const next=url(path,$('#query').value,$('#fuzzy').checked,$('#inside').checked,$('#regex').checked);
+  event.preventDefault();
+  if(client.controls({event:'submit',composing:composition.has($('#query'))}).command!=='submit') return;
+  const next=fragment(client.navigate({path,query:$('#query').value,match_names:$('#fuzzy').checked,match_text:$('#inside').checked,regex:$('#regex').checked}));
   if(location.hash===next) load(); else location.hash=next;
 };
 for(const toggle of [$('#fuzzy'),$('#inside'),$('#regex')]) toggle.onchange=()=>{
-  const text=toggle!==$('#fuzzy') && $('#inside').checked;
-  searchMode(!text && $('#fuzzy').checked,text,text && $('#regex').checked);
-  if(query && $('#query').value===query) $('#search').requestSubmit();
+  const view=client.controls({event:'toggle',target:toggle.id,query,draft:$('#query').value,composing:composition.has($('#query')),
+    names:$('#fuzzy').checked,text:$('#inside').checked,regex:$('#regex').checked});
+  searchMode(view);
+  if(view.command==='submit') $('#search').requestSubmit();
 };
 $('#clearSearch').onclick=()=>{ location.hash=url(path); };
 window.onhashchange=()=>load();
 document.addEventListener('keydown',event=>{
-  if(dialog.open || viewer.open || $('#workspace').hidden || event.isComposing) return;
-  if(event.key==='Escape') {
-    if(!filterPanel.hidden && (filterPanel.contains(event.target) || event.target===filterToggle)) {
-      event.preventDefault(); showFilters(false); filterToggle.focus();
-    } else if(event.target===$('#query')) { $('#query').value=''; if(query) location.hash=url(path); }
-    else if(selected.size) $('#clear').click();
+  if(!clientReady() || event.defaultPrevented) return;
+  const input=$('#query');
+  const target=event.target===input ? 'query' : filterPanel.contains(event.target) || event.target===filterToggle ? 'filters' : '';
+  const modified=event.ctrlKey || event.metaKey;
+  const {command}=client.controls({event:'key',key:event.key,target,query,composing:composing(event),
+    blocked:dialog.open || viewer.open || $('#workspace').hidden, search_visible:input.checkVisibility({visibilityProperty:true}),
+    editable:event.composedPath().some(node=>node instanceof Element && (node.isContentEditable || node.matches('input,select,textarea,[role="textbox"],[role="combobox"]'))),
+    shortcut_slash:event.key==='/' && !modified && !event.altKey,
+    shortcut_palette:modified && !event.shiftKey && !event.altKey && event.key.toLowerCase()==='k',
+    filters_open:!filterPanel.hidden,selected:!!selected.size});
+  switch(command) {
+    case 'close-filters': event.preventDefault(); showFilters(false); filterToggle.focus(); break;
+    case 'close-search': event.preventDefault(); input.value=''; location.hash=url(path); break;
+    case 'clear-draft': event.preventDefault(); input.value=''; break;
+    case 'clear-selection': event.preventDefault(); $('#clear').click(); break;
+    case 'focus-query': input.focus(); if(input.matches(':focus')) { event.preventDefault(); input.select(); } break;
   }
 });
 
-const verbs={mkdir:'New folder',rename:'Rename',move:'Move',copy:'Copy',delete:'Delete',upload:'Upload'};
 function promptAction(op,files=[]) {
-  if(busy) return;
+  if($('#workspace').hidden) return; // A file picker can return after session teardown.
   const targets=op==='upload' ? files : visibleEntries.filter(e=>selected.has(e.path));
-  const destination=op==='copy' || op==='move';
-  const remove=op==='delete';
-  const editing=destination || op==='rename' || op==='mkdir';
-  const button=$('#accept'), cancel=$('#cancel'), progress=$('progress[aria-label="Operation progress"]');
-  $('#title').textContent=verbs[op];
-  $('#browseAgain').hidden=!destination && op!=='upload';
+  editEvent('open',{action:{op,folder:path,items:targets.map(({name,path})=>({name,path}))}},files);
+}
+const button=$('#accept'), cancel=$('#cancel'), progress=$('progress[aria-label="Operation progress"]');
+let actionLabel='';
+function showEdit({title,action,detail,hint,editing,destination,browse,remove},value) {
+  $('#title').textContent=title;
+  $('#browseAgain').hidden=!browse;
   $('#browseAgain').href=location.href;
-  $('#detail').textContent=op==='mkdir' ? path : op==='upload' ? `To ${path}\n`+files.map(f=>f.name).join('\n') : targets.map(t=>t.path).join('\n');
+  $('#detail').textContent=detail;
   $('#field').hidden=!editing; field.required=editing;
   $('#field span').textContent=destination ? 'Destination folder (include the volume)' : 'Name';
-  const rename=op==='rename' ? targets[0] : null;
-  discardRename=rename ? ()=>renameDrafts.delete(rename.path) : null;
-  field.value=destination ? path : rename ? renameDrafts.get(rename.path)??rename.name : '';
-  field.oninput=rename ? ()=>{
-    if(field.value===rename.name) discardRename();
-    else renameDrafts.set(rename.path,field.value);
-  } : null;
-  $('#hint').textContent=remove ? 'Only files and empty folders can be deleted. This is permanent. There is no trash or undo.' : destination ? 'Example: HDD-Storage/Archive. Existing items won’t be replaced.' : 'Existing items won’t be replaced.';
-  if(op==='move') $('#hint').textContent+=' Across drives, the original stays in a .hf-recovery-… folder beside its old path until manually cleared.';
+  field.value=value;
+  $('#hint').textContent=hint;
   $('#error').textContent=''; progress.hidden=true;
-  const action=remove ? 'Delete permanently' : op==='mkdir' ? 'Create folder' : verbs[op];
-  button.textContent=action; button.className=remove ? 'hc-danger' : 'hc-primary';
+  actionLabel=button.textContent=action; button.className=remove ? 'hc-danger' : 'hc-primary';
   dialog.showModal();
   if(editing) {field.focus(); field.select();} else cancel.focus();
-  $('#edit').onsubmit=async event=>{
-    event.preventDefault();
-    if(busy) return;
-    const value=field.value;
-    const parts=value.split('/');
-    if(editing && ((!destination && parts.length!==1) || parts.some(p=>!p || p==='.' || p==='..'))) {
-      $('#error').textContent=destination ? 'Enter a volume and optional folders without a leading or trailing slash.' : 'Enter a single name without slashes, other than . or ..';
-      field.focus(); return;
-    }
-    const tasks=op==='mkdir' ? [{name:value}] : targets;
-    const cancellable=destination || op==='upload';
-    const transfer=cancellable ? new AbortController() : null;
-    const from=path, signal=transfer?.signal;
-    transferRequest=transfer;
-    busy=button.disabled=field.disabled=true;
-    cancel.disabled=!cancellable;
-    if(cancellable) cancel.textContent='Stop transfer';
-    progress.hidden=false; progress.max=tasks.length; progress.removeAttribute('value');
-    $('#error').textContent='';
-    let done=0, failure='', checkPaths=false, affected=[];
-    const recovery=[];
-    try {
-      for(const item of tasks) {
-        if(signal?.aborted) break;
-        affected=destination ? [parent(item.path),value] : [from];
-        button.textContent=`Working… ${done+1} / ${tasks.length}`;
-        if(op==='upload') await api('upload?path='+encodeURIComponent(from+'/'+item.name),item,signal);
-        else if(op==='mkdir') await api(op,{path:path+'/'+value});
-        else if(remove) await api(op,{path:item.path,confirm:true});
-        else if(op==='rename') await api('move',{path:item.path,to:parent(item.path)+'/'+value});
-        else {
-          const result=await api(op,{path:item.path,to:value+'/'+item.name},signal);
-          if(result.recovery) recovery.push(result.recovery);
-        }
-        progress.value=++done;
-      }
-    } catch(error) {
-      failure=`${tasks[done].name}: ${error.message}`;
-      checkPaths=error.checkPaths===true || (cancellable && !(error instanceof RequestError));
-    } finally {
-      transferRequest=null;
-      busy=button.disabled=cancel.disabled=field.disabled=false;
-      progress.hidden=true; button.textContent=action; cancel.textContent='Cancel';
-    }
-    if(!dialog.open) return;
-    const stopped=signal?.aborted;
-    if(failure && !done && !checkPaths && !stopped && new URLSearchParams(location.hash.slice(1)).get('path')===path) {
-      $('#error').textContent=failure; return;
-    }
-    if(!failure) discardRename?.();
-    dialog.close(); selected.clear(); updateSelection();
-    let summary=stopped ? `Stop requested. ${done} of ${tasks.length} confirmed complete.` : failure ? `${done} of ${tasks.length} completed. Stopped at ${failure}` : `${verbs[op]} complete.`;
-    if(recovery.length) summary+=' Originals retained: '+recovery.join('; ');
-    if(checkPaths || stopped) {
-      const folders=[...new Set(affected)];
-      if(recovery.length) summary+=' ·';
-      summary+=op==='upload' ? ' Inspect the destination before retrying.' : ' Inspect the source and destination before retrying.';
-      summary+=' The last transfer may have changed files.';
-      // Refresh both folders, including one not shown in the current tab. Do not replay the write.
-      busy=true;
-      const refreshed=await Promise.allSettled(folders.map(folder=>api('list?'+new URLSearchParams({path:folder}))));
-      busy=false;
-      if(refreshed.some(result=>result.status==='rejected')) summary+=' A folder could not be refreshed.';
-      await load(summary,folders);
-    } else {
-      if(!failure && !recovery.length) Hemo.toast(summary);
-      await load(recovery.length || failure ? summary : '');
-    }
-  };
 }
+function endEditEffect() {
+  operation=transferRequest=null;
+  button.disabled=cancel.disabled=field.disabled=false;
+  progress.hidden=true; button.textContent=actionLabel; cancel.textContent='Cancel';
+}
+function reduceEdit(event,data={}) {
+  const view=client.edit({event,state:editState,...data});
+  editState=view.state; busy=view.busy; editGuard=view.guard;
+  return view;
+}
+async function editEvent(event,data={},files) {
+  let view=reduceEdit(event,data);
+  for(;;) {
+    switch(view.command) {
+      case 'picker': $('#picker').click(); return;
+      case 'open': uploadFiles=files; showEdit(view.prompt,view.value); return;
+      case 'close':
+        endEditEffect(); uploadFiles=null; composition.delete(field); dialog.close(); return;
+      case 'invalid': $('#error').textContent=view.message; field.focus(); return;
+      case 'abort': cancel.disabled=true; transferRequest?.abort(); return;
+      case 'write': {
+        if(view.plan) {
+          operation=view.plan.steps;
+          transferRequest=view.plan.cancellable ? new AbortController() : null;
+          button.disabled=field.disabled=true;
+          cancel.disabled=!transferRequest;
+          if(transferRequest) cancel.textContent='Stop transfer';
+          progress.hidden=false; progress.max=operation.length; progress.removeAttribute('value');
+          $('#error').textContent='';
+        }
+        const {cursor:index,generation}=view.state, step=operation[index], signal=transferRequest?.signal;
+        const reply={index,generation,item:step.name,affected:step.affected};
+        button.textContent=view.label;
+        if(index) progress.value=index;
+        try {
+          const result=step.raw
+            ? await api(step.route+'?path='+encodeURIComponent(step.path),uploadFiles[index],signal)
+            : await api(step.route,{path:step.path,...(step.to ? {to:step.to} : {}),...(step.confirm ? {confirm:true} : {})},signal);
+          reply.recovery=result?.recovery;
+        } catch(error) {
+          reply.error=error.message || 'No response from server.';
+          reply.uncertain=error.checkPaths===true || !(error instanceof RequestError);
+        }
+        reply.same_folder=new URLSearchParams(location.hash.slice(1)).get('path')===path;
+        view=reduceEdit('reply',reply);
+        break;
+      }
+      case 'rejected': endEditEffect(); $('#error').textContent=view.outcome.error; return;
+      case 'verify':
+      case 'finished': {
+        endEditEffect(); uploadFiles=null; composition.delete(field); dialog.close();
+        storeSelection(selection('clear',[])); updateSelection();
+        const result=view.outcome;
+        if(view.command==='verify') {
+          // A missing acknowledgement only schedules reads, never another write.
+          const refreshed=await Promise.allSettled(result.folders.map(folder=>api('list?'+new URLSearchParams({path:folder}))));
+          const next=reduceEdit('verified',{generation:view.state.generation,refresh_failed:refreshed.some(r=>r.status==='rejected')});
+          if(next.command==='refresh') await load(result.summary+next.message,result.folders);
+        } else {
+          if(result.toast) Hemo.toast(result.summary);
+          await load(result.notice ? result.summary : '');
+        }
+        return;
+      }
+      default: return;
+    }
+  }
+}
+field.oninput=()=>editEvent('draft',{value:field.value});
+$('#edit').onsubmit=event=>{
+  event.preventDefault(); editEvent('submit',{value:field.value,composing:composition.has(field)});
+};
 for(const op of ['mkdir','copy','move','rename','delete']) $('#'+op).onclick=()=>promptAction(op);
-$('#upload').onclick=()=>$('#picker').click();
+$('#upload').onclick=()=>editEvent('picker');
 $('#picker').onchange=event=>{
   const files=Array.from(event.target.files); event.target.value='';
-  if(files.length) promptAction('upload',files);
+  promptAction('upload',files);
 };
-$('#cancel').onclick=()=>{
-  if(busy) {
-    if(transferRequest) {
-      $('#cancel').disabled=true;
-      transferRequest.abort();
-    }
-  } else { discardRename?.(); dialog.close(); }
-};
+$('#cancel').onclick=()=>editEvent('cancel',{composing:composition.has(field)});
 dialog.oncancel=event=>{
   event.preventDefault();
   $('#cancel').click();
 };
-window.addEventListener('beforeunload',event=>{ if(busy || renameDrafts.size) {event.preventDefault(); event.returnValue=true;} });
-load();
+window.addEventListener('beforeunload',event=>{ if(editGuard) {event.preventDefault(); event.returnValue=true;} });
+boot();

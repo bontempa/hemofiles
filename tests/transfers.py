@@ -2,6 +2,7 @@
 import hashlib
 import http.client
 import json
+import os
 import socket
 import time
 import unittest
@@ -182,6 +183,33 @@ class Transfers(harness.Hemofiles):
     def serving(self, path):
         return self.has_descriptor(lambda fd: fd.readlink() == self.root / path)
 
+    def test_reader_slots_and_logout(self):
+        paths = [f'{harness.HDD}/reader-{i}' for i in range(5)]
+        for path in paths:
+            fixture = self.root / path
+            self.addCleanup(fixture.unlink, missing_ok=True)
+            with fixture.open('wb') as f:
+                f.truncate(32 * MIB)
+        readers = [self.download(path) for path in paths[:4]]
+        for path in paths[:4]:
+            self.assertTrue(self.serving(path))
+        self.call('download', path=paths[4], reject=True, status=503)
+        dest = f'{harness.SSD}/independent-writer'
+        self.call('upload', path=dest, post=b'written despite full reader pool')
+        self.assertEqual((self.root / dest).read_bytes(), b'written despite full reader pool')
+        readers[0].close()
+        deadline = time.monotonic() + 3
+        while self.serving(paths[0]):
+            self.assertLess(time.monotonic(), deadline, 'closed reader retained its slot')
+            time.sleep(.005)
+        readers.append(self.download(paths[4]))
+        self.call('logout', post={})
+        self.call('download', path=paths[4], reject=True, status=401)
+        deadline = time.monotonic() + 3
+        while any(self.serving(path) for path in paths):
+            self.assertLess(time.monotonic(), deadline, 'logout left a worker holding a file')
+            time.sleep(.005)
+
     def test_long_download(self):
         path = harness.HDD + '/paced'
         fixture = self.root / path
@@ -205,6 +233,26 @@ class Transfers(harness.Hemofiles):
             self.assertEqual(r.read(), b'')
             print(f'Verified {count} bytes in {time.monotonic() - started:.2f}s')
         self.barrier()
+
+    def test_write_breaks_tagged_download(self):
+        path = harness.HDD + '/lease-break'
+        fixture = self.root / path
+        self.addCleanup(fixture.unlink, missing_ok=True)
+        with fixture.open('wb') as f:
+            f.truncate(32 * MIB)
+        with self.download(path) as response:
+            self.assertIsNotNone(response.headers['ETag'])
+            self.assertEqual(response.read(4096), bytes(4096))
+            # This nonblocking open requests a lease break without writing.
+            with self.assertRaises(BlockingIOError):
+                fd = os.open(fixture, os.O_WRONLY | os.O_NONBLOCK)
+                os.close(fd)
+            with self.assertRaises(http.client.IncompleteRead) as error:
+                response.read()
+            self.assertFalse(any(error.exception.partial), 'served bytes from a different version')
+        self.barrier()
+        with fixture.open('r+b') as writer:
+            writer.write(b'new version')
 
     def test_download_interruptions(self):
         path = harness.HDD + '/interrupt'

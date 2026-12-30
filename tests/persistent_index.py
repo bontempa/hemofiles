@@ -32,11 +32,11 @@ class Persistent(unittest.TestCase):
         self.file = self.folder / 'Night Sky.txt'
         self.file.write_bytes(b'abc')
 
-    def launch(self, reject=False):
+    def launch(self, reject=False, binary='./run.sh'):
         with socket.socket() as s:
             s.bind((h.HOST, 0))
             port = s.getsockname()[1]
-        proc = subprocess.Popen(['./run.sh', '--root', str(self.root), '--token-file',
+        proc = subprocess.Popen([binary, '--root', str(self.root), '--token-file',
                                  str(self.key), '--port', str(port), '--persist'],
                                 cwd=h.REPO, start_new_session=True)
         if reject:

@@ -21,6 +21,12 @@ for src in ./*.blood ./hemocore/*.blood ./package.lock ./*.c; do
         break
     fi
 done
+for src in ./client/*.blood ./client/build.sh; do
+    if [ ! -s ./web/client.wasm ] || [ "$src" -nt ./web/client.wasm ]; then
+        sh ./client/build.sh
+        break
+    fi
+done
 credential=$3
 shift 4
 exec ./hemofiles --root "$root" "$credential" "$key" "$@"

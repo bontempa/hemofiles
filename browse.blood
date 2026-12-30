@@ -1,15 +1,22 @@
 namespace hemofiles
 
 @derive(std.Json)
-priv struct Volume { name: str, total: u64, free: u64 }
+priv struct Volume {
+    name: str
+    total: u64
+    free: u64
+    used: u64
+}
 
 priv fn capacity(store: Store, open: bool) -> Reply needs { Linux } {
     let names = volumes()
     let rows: Vec<Volume> = []
     for i in 0..names.len() {
-        let stats = [0u64; 2]
+        let stats = [0u64; 3]
         if Linux.space(store.disks[i], mut stats) != 0 { return problem(503, "Usage unavailable") }
-        rows.push(Volume { name: names[i].clone(), total: stats[0], free: stats[1] })
+        rows.push(Volume {
+            name: names[i].clone(), total: stats[0], free: stats[1], used: stats[2]
+        })
     }
     json("{\"open\":$open,\"volumes\":${std.json.encode(rows)}}")
 }
@@ -85,7 +92,7 @@ priv fn browse_cached(store: Store, path: str, query: str, ranked: bool, mut ix:
         let writable = m[7] != 0 && info[7] != 0
         if row.parent != 0 {
             let parent = lookup(store,ix.dirs[row.parent].path,1)
-            writable = parent >= 0 && Linux.permit(parent,1) != 0 && info[7] != 0
+            writable = parent >= 0 && Linux.access(parent,1) != 0 && info[7] != 0
             if parent >= 0 { Linux.close(parent) }
         }
         entries.push(Entry { name: row.name.clone(), path: p, dir, size: sum.bytes, partial: sum.partial, modified: info[2], writable })

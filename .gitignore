@@ -1,3 +1,5 @@
 /hemofiles
 /.blood/
 /.hemofiles-build.*
+/client/.blood/
+/web/client.wasm

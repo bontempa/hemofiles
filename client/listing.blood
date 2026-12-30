@@ -1,0 +1,259 @@
+namespace files_client
+
+@derive(std.Json)
+priv struct Row {
+    name: str
+    path: str = ""
+    dir: bool
+    writable: bool = false
+    partial: bool = false
+    modified: Option<f64> = .None
+    size: Option<f64> = .None
+    rank: u64 = 0
+    selected: bool = false
+}
+
+@derive(std.Json)
+priv struct Listing {
+    rows: Vec<Row>
+    kind: str = ""
+    days: str = ""
+    band: str = ""
+    from: f64 = 0.0
+    until: f64 = 0.0
+    sort: str = ""
+    reverse: bool = false
+    pending: bool = false
+    limited: bool = false
+    truncated: bool = false
+    query: bool = false
+    inside: bool = false
+    omitted: u64 = 0
+    skipped: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Projection {
+    order: Vec<u64> = []
+    visible: Vec<u64> = []
+    kinds: Vec<str> = []
+    kept: Vec<u64> = []
+    active: u64 = 0
+    empty: bool = false
+    state: str = ""
+    detail: str = ""
+    folders: u64 = 0
+    files: u64 = 0
+    warnings: Vec<str> = []
+    rows: Vec<RowView> = []
+    hide_reset: bool = true
+    refine_tail: str = ""
+    filtered: bool = false
+    totals: str = ""
+    skipped_tail: str = ""
+}
+
+@derive(std.Json)
+priv struct RowView {
+    amount: Quantity
+    parent: str
+    read_only: str
+    kind_label: str
+    action_label: str
+}
+
+priv fn kind(entry: Row) -> str {
+    if entry.dir { return "folder" }
+    let parts = entry.name.split(".")
+    match std.text.ascii_lower_str(parts[parts.len()-1]) {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "tif" | "tiff" | "tga" | "heic" | "avif" => "image",
+        "mp4" | "mkv" | "avi" | "mov" | "webm" => "video",
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" => "audio",
+        "tar" | "gz" | "zip" | "xz" | "7z" | "rar" | "zst" => "archive",
+        "txt" | "md" | "doc" | "docx" | "pdf" | "csv" | "json" | "log" => "document",
+        _ => "file"
+    }
+}
+
+priv fn matches(row: Row, category: str, input: Listing) -> bool {
+    if input.kind != "" && input.kind != category { return false }
+    if input.days != "" {
+        let .Some(t) = row.modified else { return false }
+        if !(t >= input.from && t < input.until) { return false }
+    }
+    let n = row.size ?? -1.0
+    match input.band {
+        "small" => !row.partial && n >= 0.0 && n < 1048576.0,
+        "medium" => !row.partial && n >= 1048576.0 && n < 104857600.0,
+        "large" => !row.partial && n >= 104857600.0,
+        _ => true
+    }
+}
+
+// Only browser collation weights are supplied by the host, using its current
+// locale. Directory precedence, missing values, direction and ties belong here.
+priv fn before(a: Row, b: Row, sort: str, reverse: bool) -> bool {
+    if a.dir != b.dir { return a.dir }
+    if sort == "name" { return if reverse { a.rank > b.rank } else { a.rank < b.rank } }
+    let x = if sort == "size" { a.size } else { a.modified }
+    let y = if sort == "size" { b.size } else { b.modified }
+    match (x,y) {
+        (.Some(l),.Some(r)) => if reverse { l > r } else { l < r },
+        (.Some(_),.None) => true,
+        _ => false
+    }
+}
+
+priv fn ordered(input: Listing) -> Vec<u64> {
+    let n = input.rows.len()
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    if input.sort != "name" && input.sort != "size" && input.sort != "modified" { return order }
+    let dest: Vec<u64> = []
+    for _i in 0..n { dest.push(0u64) }
+    let width = 1u64
+    while width < n {
+        let begin = 0u64
+        while begin < n {
+            let mid = std.num.min(begin+width,n)
+            let end = std.num.min(mid+width,n)
+            let a = begin
+            let b = mid
+            for at in begin..end {
+                if b < end && (a == mid || before(input.rows[order[b]],input.rows[order[a]],input.sort,input.reverse)) {
+                    dest[at] = order[b]; b += 1
+                } else { dest[at] = order[a]; a += 1 }
+            }
+            begin = end
+        }
+        for i in 0..n { order[i] = dest[i] }
+        width *= 2
+    }
+    order
+}
+
+priv fn project(input: Listing) -> Projection {
+    let out = Projection { order: ordered(input) }
+    for row in input.rows { out.kinds.push(kind(row)) }
+    for i in out.order {
+        if matches(input.rows[i],out.kinds[i],input) {
+            let row = input.rows[i]
+            let category = out.kinds[i]
+            let label = match category {
+                "folder" => "Folder", "document" => "Document", "image" => "Image", "video" => "Video",
+                "audio" => "Audio", "archive" => "Archive", _ => "File"
+            }
+            let action = if row.dir { "Open" } else { "Download" }
+            out.rows.push(RowView { amount: row_quantity(row,input.pending), parent: if input.query { split_parent(row.path) } else { "" },
+                read_only: if row.writable { "" } else { "Read-only" }, kind_label: label, action_label: "$action ${row.name}" })
+            out.visible.push(i)
+            if input.rows[i].selected { out.kept.push(i) }
+            if input.rows[i].dir { out.folders += 1 } else { out.files += 1 }
+        }
+    }
+    if input.kind != "" { out.active += 1 }
+    if input.days != "" { out.active += 1 }
+    if input.band != "" { out.active += 1 }
+    let hidden = if input.omitted == 0 { "" } else {
+        let noun = if input.omitted == 1 { "item" } else { "items" }
+        "${input.omitted} protected or linked $noun not shown"
+    }
+    out.empty = out.active > 0 && out.visible.is_empty()
+    if out.empty && !input.rows.is_empty() {
+        out.state = "No items match these filters"
+        out.detail = if input.pending { "More items may appear as results update. You can also clear the filters." } else {
+            "Clear the filters to see all items returned here."
+        }
+    } else if out.visible.is_empty() {
+        out.state = if input.pending { if input.query { "Searching…" } else { "Loading files…" } }
+            else if input.inside { "No matches in searched files" }
+            else if input.query { "No matching names. Try another search." }
+            else if hidden != "" { "Nothing to show here. $hidden." }
+            else { "This folder is empty." }
+    }
+    if input.limited { out.warnings.push("Showing up to 1,000 items. Sorting applies only to the displayed items. Filters can only refine returned items. Narrow your search or open a smaller folder.") }
+    if input.pending { out.warnings.push(if input.query { "Searching…" } else { "Counting folder sizes…" }) }
+    else if input.truncated {
+        out.warnings.push(if input.inside { "Search limit reached. Try a smaller folder." }
+            else if input.query { "Some folders were skipped or changed." } else { "Some items could not be read." })
+    }
+    if hidden != "" { out.warnings.push("$hidden.") }
+    out.filtered = out.active > 0
+    out.hide_reset = !out.filtered || out.empty
+    out.refine_tail = if out.filtered { "returned" } else if out.visible.len() == 1 { "item" } else { "items" }
+    let folder = if out.folders == 1 { "folder" } else { "folders" }
+    let file = if out.files == 1 { "file" } else { "files" }
+    out.totals = "${out.folders} $folder · ${out.files} $file"
+    if input.skipped > 0 { out.skipped_tail = if input.skipped == 1 { "entry skipped." } else { "entries skipped." } }
+    if input.band != "" { out.warnings.push("Incomplete or unknown sizes excluded.") }
+    out
+}
+
+@export("files_call")
+pub fn call(op: u32, input: [u8], mut out: [u8]) -> u32 {
+    let text = match op {
+        1u32 => {
+            let data = std.json.decode_bytes<Listing>(input) ?? return 0u32
+            if data.rows.len() > 1000 { return 0u32 }
+            std.json.encode(project(data))
+        },
+        2u32 => std.json.encode(selection(std.json.decode_bytes<Selection>(input) ?? return 0u32)),
+        3u32 => std.json.encode(prompt(std.json.decode_bytes<Action>(input) ?? return 0u32)),
+        4u32 => std.json.encode(plan(std.json.decode_bytes<Action>(input) ?? return 0u32)),
+        5u32 => std.json.encode(finish(std.json.decode_bytes<ActionResult>(input) ?? return 0u32)),
+        6u32 => std.json.encode(navigate(std.json.decode_bytes<Navigation>(input) ?? return 0u32)),
+        7u32 => std.json.encode(poll(std.json.decode_bytes<CountPoll>(input) ?? return 0u32)),
+        8u32 => std.json.encode(viewer_response(std.json.decode_bytes<ResponseInfo>(input) ?? return 0u32)),
+        9u32 => std.json.encode(viewer_plan(std.json.decode_bytes<ViewerInput>(input) ?? return 0u32)),
+        10u32 => {
+            let data = std.json.decode_bytes<Vec<MarkupInput>>(input) ?? return 0u32
+            if data.len() > 512 { return 0u32 }
+            let nodes: Vec<MarkupNode> = []
+            for item in data { nodes.push(markup_node(item)) }
+            std.json.encode(nodes)
+        },
+        11u32 => {
+            let data = std.json.decode_bytes<Jumps>(input) ?? return 0u32
+            if data.headings.len() > 100000 || data.fragments.len() > 100000 { return 0u32 }
+            std.json.encode(jump_targets(data))
+        },
+        12u32 => std.json.encode(excerpt_plan(std.json.decode_bytes<ExcerptInput>(input) ?? return 0u32)),
+        13u32 => {
+            let data = std.json.decode_bytes<Vec<str>>(input) ?? return 0u32
+            if data.len() > 128 { return 0u32 }
+            let labels: Vec<str> = []
+            for label in data { labels.push(source_class(label)) }
+            std.json.encode(labels)
+        },
+        20u32 => std.json.encode(session(std.json.decode_bytes<SessionEvent>(input) ?? return 0u32)),
+        21u32 => std.json.encode(places(std.json.decode_bytes<Places>(input) ?? return 0u32)),
+        22u32 => std.json.encode(list_status(std.json.decode_bytes<ListReply>(input) ?? return 0u32)),
+        23u32 => std.json.encode(controls(std.json.decode_bytes<Controls>(input) ?? return 0u32)),
+        24u32 => std.json.encode(edit(std.json.decode_bytes<EditEvent>(input) ?? return 0u32)),
+        _ => return 0u32
+    }
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() <= out.len() {
+        for i in 0..bytes.len() { out[i] = bytes[i] }
+    }
+    bytes.len().to_u32()
+}
+
+test "refinement excludes incomplete, missing and out-of-window entries" {
+    let rows: Vec<Row> = [Row { name: "old.txt", dir: false, modified: .Some(9.0), size: .Some(1048576.0) },
+        Row { name: "unknown.txt", dir: false },
+        Row { name: "partial.txt", dir: false, modified: .Some(10.0), size: .Some(1048576.0), partial: true },
+        Row { name: "today.TXT", dir: false, modified: .Some(10.0), size: .Some(1048576.0), selected: true },
+        Row { name: "tomorrow.txt", dir: false, modified: .Some(20.0), size: .Some(1048576.0) }]
+    let result = project(Listing { rows, kind: "document", days: "1", from: 10.0, until: 20.0, band: "medium" })
+    assert result.visible.len() == 1 && result.visible[0] == 3 && result.kept.len() == 1 && result.kept[0] == 3 && result.active == 3
+}
+
+test "stable descending size still keeps directory first and unknown last" {
+    let rows: Vec<Row> = [Row { name: "equal-a", dir: false, size: .Some(8.0) }, Row { name: "unknown", dir: false },
+        Row { name: "folder", dir: true }, Row { name: "equal-b", dir: false, size: .Some(8.0) }]
+    let sorted = project(Listing { rows: rows.clone(), sort: "size", reverse: true })
+    assert sorted.order[0] == 2 && sorted.order[1] == 0 && sorted.order[2] == 3 && sorted.order[3] == 1
+    let ranked = project(Listing { rows })
+    for i in 0..4 { assert ranked.order[i] == i }
+}

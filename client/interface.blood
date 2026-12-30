@@ -1,0 +1,415 @@
+namespace files_client
+
+// These are browser view states only. No response or client state grants access.
+@derive(std.Json)
+priv struct SessionEvent {
+    event: str
+    phase: str = "cold"
+    hostname: str = ""
+    route: str = ""
+    status: u64 = 0
+    written: bool = false
+    open: bool = false
+    check_paths: bool = false
+    parsed: bool = false
+    decoded: bool = false
+    acknowledged: bool = false
+    reason: str = ""
+}
+@derive(std.Json)
+priv struct SessionView {
+    phase: str
+    command: str = ""
+    message: str = ""
+    account: bool = false
+    logout: bool = false
+    expired: bool = false
+    uncertain: bool = false
+    binary: bool = false
+    denied: bool = false
+}
+priv fn session(input: SessionEvent) -> SessionView {
+    let out = SessionView { phase: input.phase.clone() }
+    match input.event {
+        "start" => { out.account = input.hostname != "127.0.0.1"; out.command = "probe" },
+        "browse" => { if input.phase == "cold" || input.phase == "signed" || input.phase == "active" || input.phase == "open" { out.command = "browse" } },
+        "login" => { if input.phase == "login" { out.command = "login"; out.phase = "signing" } },
+        "login-ok" => { if input.phase == "signing" { out.command = "probe"; out.phase = "signed" } },
+        "login-error" => { if input.phase == "signing" { out.phase = "login"; out.command = "login-error"; out.message = input.reason.clone() } },
+        "logout" => { if input.phase == "active" { out.command = "logout"; out.phase = "leaving" } },
+        "logout-ok" => { if input.phase == "leaving" { out.phase = "login"; out.command = "forget" } },
+        "logout-error" => { if input.phase == "leaving" { out.phase = "active"; out.command = "toast"; out.message = "Sign out failed. ${input.reason}" } },
+        "volumes" => { out.phase = if input.open { "open" } else { "active" }; out.command = "workspace"; out.logout = !input.open },
+        "failed" => {
+            if input.phase == "cold" || input.phase == "signed" {
+                out.phase = "login"; out.command = "reset"; out.message = "${input.reason} Try signing in again."
+            } else if input.phase == "active" || input.phase == "open" { out.command = "offline"; out.message = "${input.reason} Refresh to retry." }
+        },
+        "resume" => { if input.phase == "handoff" { out.command = "navigate" } },
+        "expire" => {
+            if input.phase == "open" {
+                out.phase = "handoff"; out.command = "handoff"; out.message = "Your session expired. Sign in again."
+            } else if input.phase != "login" && input.phase != "signing" && input.phase != "handoff" {
+                out.phase = "login"; out.command = "reset"
+                if input.phase != "cold" { out.message = if input.reason == "" { "Your session expired. Sign in again." } else { input.reason.clone() } }
+            }
+        },
+        "response" => {
+            out.expired = input.status == 401 && input.route != "login"
+            let ok = input.status >= 200 && input.status < 300
+            out.binary = ok && input.route == "archive"
+            let unconfirmed = input.parsed && input.written && (!input.decoded || (ok && !input.acknowledged && input.status != 204))
+            out.denied = !ok || unconfirmed || (input.parsed && !input.decoded)
+            out.uncertain = input.check_paths || input.status == 502 || input.status == 504 || (input.written && input.status >= 500) || unconfirmed
+            out.message = if input.reason != "" { input.reason.clone() }
+                else if ok && unconfirmed { "The server did not confirm the request." }
+                else if ok && out.denied { "Invalid file browser response." }
+                else { "Request failed (${input.status})." }
+        },
+        _ => {}
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct Quantity { number: f64 = 0.0, unit: str = "", prefix: str = "", suffix: str = "", text: str = "—", title: str = "" }
+priv fn quantity(value: Option<f64>) -> Quantity {
+    let .Some(n) = value else { return Quantity {} }
+    if n < 0.0 { return Quantity {} }
+    let unit = 0u64
+    let amount = n
+    while amount >= 1024.0 && unit < 5 { amount /= 1024.0; unit += 1 }
+    let units = ["B","KiB","MiB","GiB","TiB","PiB"]
+    Quantity { number: amount, unit: units[unit].clone() }
+}
+priv fn row_quantity(row: Row, pending: bool) -> Quantity {
+    let out = quantity(row.size)
+    if !row.partial { return out }
+    if pending {
+        if (row.size ?? 0.0f64) > 0.0 { out.suffix = "…" } else { out.text = "Counting…" }
+        out.title = "Still counting"
+    } else if (row.size ?? 0.0f64) > 0.0 {
+        out.prefix = "≥ "; out.title = "At least this much. Part of this folder cannot be read."
+    } else { out.text = "Not readable"; out.title = "This folder cannot be read." }
+    out
+}
+@derive(std.Json)
+priv struct Volume {
+    name: str
+    total: Option<f64> = .None
+    free: Option<f64> = .None
+    used: Option<f64> = .None
+}
+@derive(std.Json)
+priv struct Places { volumes: Vec<Volume>, path: str = "", query: str = "" }
+@derive(std.Json)
+priv struct VolumeView {
+    name: str
+    current: bool
+    percent: Option<u64> = .None
+    free: Quantity = Quantity {}
+    total: Quantity = Quantity {}
+    meter_label: str = ""
+    usage_text: str = "—"
+    free_text: str = "Usage unavailable"
+    total_text: str = ""
+}
+@derive(std.Json)
+priv struct Crumb { name: str, path: str, current: bool }
+@derive(std.Json)
+priv struct PlacesView {
+    path: str
+    summary: str
+    volumes: Vec<VolumeView> = []
+    crumbs: Vec<Crumb> = []
+    error: str = ""
+}
+priv fn places(input: Places) -> PlacesView {
+    let path = if input.path != "" { input.path.clone() } else if !input.volumes.is_empty() { input.volumes[0].name.clone() } else { "" }
+    let n = input.volumes.len()
+    let noun = if n == 1 { "volume" } else { "volumes" }
+    let out = PlacesView { path: path.clone(), summary: "$n $noun" }
+    if path == "" { out.error = "No volumes available."; return out }
+    let parts = path.split("/")
+    let crumb = ""
+    for i in 0..parts.len() {
+        if i > 0 { crumb.push("/") }
+        crumb.push(parts[i])
+        out.crumbs.push(Crumb { name: parts[i].clone(), path: crumb.clone(), current: i+1 == parts.len() })
+    }
+    for volume in input.volumes {
+        let view = VolumeView { current: volume.name == parts[0], meter_label: "${volume.name} used", name: volume.name.clone() }
+        let used = volume.used ?? -1.0
+        let free = volume.free ?? -1.0
+        if used >= 0.0 && free >= 0.0 && used+free > 0.0 {
+            let percent = (used/(used+free)*100.0+0.5).to_u64()
+            view.percent = .Some(percent)
+            view.usage_text = "$percent%"
+            view.free = quantity(volume.free)
+            view.free_text = " free"
+            if (volume.total ?? 0.0f64) > 0.0 { view.total = quantity(volume.total); view.total_text = " of " }
+        }
+        out.volumes.push(view)
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct ListReply {
+    pending: bool = false
+    limited: bool = false
+    incomplete: Option<bool> = .None
+    truncated: bool = false
+    omitted: u64 = 0
+    skipped: u64 = 0
+    writable: bool = false
+    query: bool = false
+    inside: bool = false
+}
+@derive(std.Json)
+priv struct ListStatus { pending: bool, limited: bool, truncated: bool, omitted: u64, skipped: u64, create: bool }
+priv fn list_status(input: ListReply) -> ListStatus {
+    ListStatus { pending: input.pending, limited: input.limited, truncated: input.incomplete ?? input.truncated,
+        omitted: input.omitted, skipped: if input.inside { input.skipped } else { 0u64 }, create: !input.query && input.writable }
+}
+
+@derive(std.Json)
+priv struct Controls {
+    event: str = ""
+    target: str = ""
+    key: str = ""
+    composing: bool = false
+    blocked: bool = false
+    editable: bool = false
+    search_visible: bool = false
+    shortcut_slash: bool = false
+    shortcut_palette: bool = false
+    filters_open: bool = false
+    selected: bool = false
+    query: str = ""
+    draft: str = ""
+    names: bool = false
+    text: bool = false
+    regex: bool = false
+    sort: str = "name"
+    reverse: bool = false
+    ranked: bool = false
+}
+@derive(std.Json)
+priv struct ControlView {
+    command: str = ""
+    names: bool = false
+    text: bool = false
+    regex: bool = false
+    placeholder: str = "Search names…"
+    sort: str
+    reverse: bool
+    ranked: bool
+    aria_sort: str = ""
+}
+priv fn controls(input: Controls) -> ControlView {
+    let out = ControlView { sort: input.sort.clone(), reverse: input.reverse, ranked: input.ranked }
+    if input.event == "sort" {
+        out.sort = input.target.clone()
+        out.reverse = !input.ranked && input.sort == input.target && !input.reverse
+        out.ranked = false
+    }
+    if !out.ranked { out.aria_sort = if out.reverse { "descending" } else { "ascending" } }
+    if input.event == "key" {
+        if input.composing || input.blocked { return out }
+        if input.key == "Escape" {
+            out.command = if input.filters_open && input.target == "filters" { "close-filters" }
+                else if input.target == "query" { if input.query == "" { "clear-draft" } else { "close-search" } }
+                else if input.selected { "clear-selection" } else { "" }
+        } else if input.search_visible && ((input.shortcut_slash && !input.editable && input.target != "query") || (input.shortcut_palette && (!input.editable || input.target == "query"))) {
+            out.command = "focus-query"
+        }
+    } else if input.event == "submit" {
+        if !input.composing { out.command = "submit" }
+    } else if input.event == "toggle" || input.event == "mode" {
+        out.text = input.text && input.target != "fuzzy"
+        out.names = input.names && !out.text
+        out.regex = out.text && input.regex
+        if out.text { out.placeholder = "Search text…" }
+        if input.event == "toggle" && !input.composing && input.query != "" && input.draft == input.query { out.command = "submit" }
+    }
+    out
+}
+
+// The effect host owns File objects, AbortControllers and the immutable plan.
+// Only this state machine can ask it to dispatch the next plan slot.
+@derive(std.Json)
+priv struct RenameDraft { path: str, value: str }
+@derive(std.Json)
+priv struct EditState {
+    phase: str = "idle"
+    generation: u64 = 0
+    action: Action = Action { op: "", folder: "", items: [] }
+    drafts: Vec<RenameDraft> = []
+    cursor: u64 = 0
+    total: u64 = 0
+    cancellable: bool = false
+    stopping: bool = false
+    recovery: Vec<str> = []
+}
+@derive(std.Json)
+priv struct EditEvent {
+    event: str
+    state: EditState = EditState {}
+    action: Action = Action { op: "", folder: "", items: [] }
+    value: str = ""
+    generation: u64 = 0
+    index: u64 = 0
+    composing: bool = false
+    same_folder: bool = false
+    error: str = ""
+    uncertain: bool = false
+    affected: Vec<str> = []
+    item: str = ""
+    recovery: str = ""
+    refresh_failed: bool = false
+}
+@derive(std.Json)
+priv struct EditView {
+    state: EditState
+    command: str = ""
+    value: str = ""
+    label: str = ""
+    prompt: Option<Prompt> = .None
+    plan: Option<ActionPlan> = .None
+    outcome: Option<ActionOutcome> = .None
+    busy: bool = false
+    guard: bool = false
+    message: str = ""
+}
+priv fn without_draft(drafts: Vec<RenameDraft>, path: str) -> Vec<RenameDraft> {
+    let out: Vec<RenameDraft> = []
+    for draft in drafts { if draft.path != path { out.push(draft.clone()) } }
+    out
+}
+priv fn edit(input: EditEvent) -> EditView {
+    let out = EditView { state: input.state.clone() }
+    let s = input.state.clone()
+    let rename = s.action.op == "rename" && s.action.items.len() == 1
+    let target = if rename { s.action.items[0].path.clone() } else { "" }
+    match input.event {
+        "reset" | "abandon" => {
+            if input.event == "reset" || s.phase == "editing" {
+                out.state = EditState { generation: s.generation+1, drafts: if input.event == "reset" { [] } else { s.drafts.clone() } }
+                out.command = "close"
+            }
+        },
+        "picker" => { if s.phase == "idle" { out.command = "picker" } },
+        "open" => {
+            let op = input.action.op
+            if s.phase == "idle" && verb(op) != "" && (op == "mkdir" || !input.action.items.is_empty()) && (op != "rename" || input.action.items.len() == 1) {
+                out.state = EditState { phase: "editing", generation: s.generation+1, action: input.action.clone(), drafts: s.drafts.clone() }
+                out.command = "open"
+                out.prompt = .Some(prompt(input.action))
+                if destination(op) { out.value = input.action.folder.clone() }
+                if op == "rename" {
+                    let item = input.action.items[0]
+                    out.value = item.name.clone()
+                    for draft in s.drafts { if draft.path == item.path { out.value = draft.value.clone() } }
+                }
+            }
+        },
+        "draft" => {
+            if s.phase == "editing" && rename {
+                out.state.drafts = without_draft(s.drafts,target)
+                if input.value != s.action.items[0].name { out.state.drafts.push(RenameDraft { path: target.clone(), value: input.value.clone() }) }
+            }
+        },
+        "cancel" => {
+            if !input.composing && s.phase == "editing" {
+                out.state = EditState { generation: s.generation+1, drafts: without_draft(s.drafts,target) }
+                out.command = "close"
+            } else if !input.composing && s.phase == "writing" && s.cancellable && !s.stopping {
+                out.state.stopping = true; out.command = "abort"
+            }
+        },
+        "submit" => {
+            if s.phase == "editing" && !input.composing {
+                let action = s.action.clone()
+                action.value = input.value.clone()
+                let planned = plan(action)
+                if planned.error != "" || planned.steps.is_empty() {
+                    out.command = "invalid"; out.message = if planned.error != "" { planned.error.clone() } else { "No items to change." }
+                } else {
+                    out.state.phase = "writing"; out.state.cursor = 0; out.state.total = planned.steps.len()
+                    out.state.cancellable = planned.cancellable; out.state.stopping = false; out.state.recovery = []
+                    out.plan = .Some(planned); out.command = "write"
+                }
+            }
+        },
+        "reply" => {
+            if s.phase == "writing" && input.generation == s.generation && input.index == s.cursor {
+                if input.error == "" {
+                    out.state.cursor += 1
+                    if destination(s.action.op) && input.recovery != "" { out.state.recovery.push(input.recovery.clone()) }
+                }
+                if !s.stopping && input.error == "" && out.state.cursor < s.total { out.command = "write" }
+                else {
+                    let outcome = finish(ActionResult { op: s.action.op.clone(), error: input.error.clone(), item: input.item.clone(),
+                        check_paths: input.uncertain, stopped: s.stopping, same_folder: input.same_folder,
+                        done: out.state.cursor, total: s.total, affected: input.affected.clone(), recovery: out.state.recovery.clone() })
+                    out.command = if outcome.error != "" { "rejected" } else if outcome.verify { "verify" } else { "finished" }
+                    if outcome.discard { out.state.drafts = without_draft(s.drafts,target) }
+                    if outcome.error != "" { out.state.phase = "editing" }
+                    else {
+                        out.state = EditState { phase: if outcome.verify { "verifying" } else { "idle" }, generation: s.generation+1, drafts: out.state.drafts.clone() }
+                    }
+                    out.outcome = .Some(outcome)
+                }
+            }
+        },
+        "verified" => {
+            if s.phase == "verifying" && input.generation == s.generation {
+                out.state.phase = "idle"; out.command = "refresh"
+                if input.refresh_failed { out.message = " A folder could not be refreshed." }
+            }
+        },
+        _ => {}
+    }
+    if out.command == "write" {
+        let done = out.state.cursor+1
+        out.label = "Working… $done / ${out.state.total}"
+    }
+    out.busy = out.state.phase == "writing" || out.state.phase == "verifying"
+    out.guard = out.busy || !out.state.drafts.is_empty()
+    out
+}
+
+test "cold versus revoked session and ambiguous response" {
+    let cold = session(SessionEvent { event: "expire" })
+    assert cold.command == "reset" && cold.phase == "login" && cold.message == ""
+    assert session(SessionEvent { event: "expire", phase: "active" }).message == "Your session expired. Sign in again."
+    assert session(SessionEvent { event: "response", status: 401, route: "login" }).expired == false
+    assert session(SessionEvent { event: "response", status: 500, route: "move", written: true }).uncertain
+}
+
+test "list metadata and elapsed counts do not erase an explicit complete response" {
+    let status = list_status(ListReply { query: true, writable: true, incomplete: .Some(false), truncated: true, skipped: 2 })
+    assert !status.truncated && !status.create && status.skipped == 0
+    let row = Row { name: "a", dir: true, partial: true, size: .Some(1048576.0) }
+    let amount = row_quantity(row,false)
+    assert amount.number == 1.0 && amount.unit == "MiB" && amount.prefix != ""
+}
+
+test "composition cannot clear a selection or commit an edit" {
+    assert controls(Controls { event: "key", key: "Escape", composing: true, selected: true }).command == ""
+    assert controls(Controls { event: "key", key: "Escape", target: "filters", filters_open: true, selected: true }).command == "close-filters"
+    assert edit(EditEvent { event: "submit", composing: true, state: EditState { phase: "editing" } }).command == ""
+}
+
+test "uncertain one-shot write enters verification and rejects stale completion" {
+    let opened = edit(EditEvent { event: "open", action: Action { op: "mkdir", folder: "Example", items: [] } })
+    let started = edit(EditEvent { event: "submit", state: opened.state, value: "Child" })
+    assert started.command == "write" && started.busy
+    let reply = EditEvent { event: "reply", state: started.state, generation: 1, error: "Lost", uncertain: true, same_folder: true, affected: ["Example"] }
+    let finished = edit(reply)
+    assert finished.command == "verify" && finished.busy
+    reply.state = finished.state.clone()
+    assert edit(reply).command == ""
+    assert edit(EditEvent { event: "submit", state: finished.state, value: "Child" }).command == ""
+}

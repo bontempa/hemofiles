@@ -1,7 +1,8 @@
-// Linux operations unavailable as descriptor-relative calls in Blood 0.0.25.
+// Linux operations unavailable as descriptor-relative calls in Blood.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/openat2.h>
@@ -15,6 +16,7 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 static int path(char *out, const uint8_t *s, size_t n) {
@@ -26,42 +28,43 @@ static int path(char *out, const uint8_t *s, size_t n) {
 
 // Absolute or relative host paths only at startup. Below a volume never
 // cross a mount boundary (including bind mounts), even during resolution.
-int hf_open(int parent, const uint8_t *s, size_t n, int dir, int volume) {
+int hf_open(int parent, const uint8_t *s, size_t n, int dir) {
     char p[PATH_MAX];
     if (path(p,s,n)) return -1;
-    if (volume && (parent < 0 || (strcmp(p,"HDD-Storage") &&
-            strcmp(p,"SSD-Storage") && strcmp(p,"eMMC-Storage")))) return -1;
     struct open_how how = {
         .flags = O_CLOEXEC | (dir ? O_DIRECTORY | O_RDONLY : O_PATH),
-        .resolve = RESOLVE_NO_SYMLINKS | (parent < 0 ? 0 : RESOLVE_BENEATH |
-                   (volume ? 0 : RESOLVE_NO_XDEV))
+        .resolve = RESOLVE_NO_SYMLINKS | (parent < 0 ? 0 : RESOLVE_BENEATH | RESOLVE_NO_XDEV)
     };
-    return syscall(SYS_openat2, parent < 0 ? AT_FDCWD : parent, p, &how, sizeof how);
+    return syscall(SYS_openat2,parent < 0 ? AT_FDCWD : parent,p,&how,sizeof how);
 }
-// Cache is an explicitly provisioned private sibling, never a user path.
-// Pin and lock the directory throughout the serving loop, including between
-// individual kv opens. Refuse aliases of configured volume roots.
-int hf_cache(int parent, int a, int b, int c, const uint8_t *dir, size_t len) {
+static int leaf(char *out,const uint8_t *s,size_t n);
+// One leaf, resolved relative to the pinned parent. Blood owns the allowlist.
+int hf_open_mount_leaf(int parent,const uint8_t *s,size_t n,int dir) {
+    char p[PATH_MAX];
+    if (parent<0 || leaf(p,s,n)) return -1;
     struct open_how how = {
-        .flags = O_RDONLY|O_DIRECTORY|O_CLOEXEC,
-        .resolve = RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_XDEV
+        .flags = O_CLOEXEC | (dir ? O_DIRECTORY | O_RDONLY : O_PATH),
+        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
     };
-    int fd = len ? hf_open(-1,dir,len,1,0) : syscall(SYS_openat2,parent,".hemofiles-index",&how,sizeof how);
-    if (fd < 0) return -1;
-    struct stat st, disk;
-    int volumes[] = {a,b,c};
-    if (fstat(fd,&st) || st.st_uid != geteuid() || (st.st_mode & 07777) != 0700 ||
-        flock(fd,LOCK_EX|LOCK_NB)) goto fail;
-    for (int i=0; i<3; i++) {
-        if (fstat(volumes[i],&disk) || (st.st_dev == disk.st_dev && (len || st.st_ino == disk.st_ino))) goto fail;
-    }
-    umask(0077);
-    return fd;
-fail:
-    close(fd);
-    return -1;
+    return syscall(SYS_openat2,parent,p,&how,sizeof how);
 }
+int hf_lock(int fd) { return flock(fd,LOCK_EX|LOCK_NB)==0; }
+void hf_private_umask(void) { umask(0077); }
 void hf_close(int fd) { close(fd); }
+
+// The download child owns the lease and checks for a pending break before
+// emitting any freshly read bytes. Its SIGIO disposition does not affect the
+// acceptor or other workers. Closing the descriptor releases the lease.
+uint32_t hf_fs_type(int fd) {
+    struct statfs fs;
+    return fstatfs(fd,&fs) ? 0 : (uint32_t)fs.f_type;
+}
+int hf_lease_read(int fd) {
+    if (signal(SIGIO,SIG_IGN)==SIG_ERR || fcntl(fd,F_SETOWN,getpid())<0) return 0;
+    return fcntl(fd,F_SETLEASE,F_RDLCK)==0;
+}
+int hf_lease_valid(int fd) { return fcntl(fd,F_GETLEASE)==F_RDLCK; }
+void hf_lease_drop(int fd) { (void)fcntl(fd,F_SETLEASE,F_UNLCK); }
 
 // Reopen the already pinned regular inode, not a possibly replaced path.
 int hf_reader(int fd) {
@@ -91,9 +94,14 @@ int hf_stat(int fd, int64_t *out, size_t n) {
 }
 int hf_space(int fd, uint64_t *out, size_t n) {
     struct statvfs st;
-    if (n < 2 || fstatvfs(fd,&st)) return -1;
-    out[0] = st.f_blocks * st.f_frsize;
-    out[1] = st.f_bavail * st.f_frsize;
+    if (n < 3 || fstatvfs(fd,&st)) return -1;
+    uint64_t blocks = st.f_blocks, available = st.f_bavail, unit = st.f_frsize;
+    if (!unit || st.f_bfree > blocks || blocks > UINT64_MAX / unit ||
+        available > UINT64_MAX / unit) return -1;
+    out[0] = blocks * unit;
+    out[1] = available * unit;
+    // f_bfree includes reserved blocks; f_bavail is the caller's usable space.
+    out[2] = (blocks - st.f_bfree) * unit;
     return 0;
 }
 // Describe an entry that cannot be opened: links, other mounts, special files.
@@ -170,44 +178,37 @@ int hf_timeout(int fd) {
     return setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&r,sizeof r) ||
            setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&w,sizeof w);
 }
-// The only permitted mount transitions are the three literal startup leaves.
-// Fixture mode permits no transitions. Production requires independent devices,
-// not three bind aliases, and isolates private state and token from all three.
-static int identity(int fd,struct statx *s) {
-    return statx(fd,"",AT_EMPTY_PATH,STATX_INO|STATX_MNT_ID,s) ||
-        (s->stx_mask & (STATX_INO|STATX_MNT_ID)) != (STATX_INO|STATX_MNT_ID);
+// Three fields from one descriptor statx: mount ID, device, inode.
+int hf_identity(int fd,uint64_t *out,size_t n) {
+    struct statx s;
+    unsigned want=STATX_INO|STATX_MNT_ID;
+    if (n<3 || statx(fd,"",AT_EMPTY_PATH,want,&s) || (s.stx_mask&want)!=want) return 0;
+    out[0]=s.stx_mnt_id;
+    out[1]=((uint64_t)s.stx_dev_major<<32)|s.stx_dev_minor;
+    out[2]=s.stx_ino;
+    return 1;
 }
-static int device(struct statx *a,struct statx *b) {
-    return a->stx_dev_major==b->stx_dev_major && a->stx_dev_minor==b->stx_dev_minor;
+// Regular-file kind, full mode, owner match, links, size, device, inode.
+int hf_private_info(int fd,int64_t *out,size_t n) {
+    struct stat s;
+    if (n<7 || fstat(fd,&s)) return 0;
+    out[0]=S_ISREG(s.st_mode);
+    out[1]=s.st_mode&07777;
+    out[2]=s.st_uid==geteuid();
+    out[3]=s.st_nlink;
+    out[4]=s.st_size;
+    out[5]=s.st_dev;
+    out[6]=s.st_ino;
+    return 1;
 }
-int hf_roots(int parent,int key,int a,int b,int c,int strict) {
-    struct statx root,secret,d[3];
-    int fds[]={a,b,c};
-    if (identity(parent,&root) || identity(key,&secret)) return -1;
-    for (int i=0;i<3;i++) {
-        if (identity(fds[i],d+i)) return -1;
-        if (!strict && root.stx_mnt_id!=d[i].stx_mnt_id) return -1;
-        if (strict && (root.stx_mnt_id==d[i].stx_mnt_id || device(&root,d+i) || device(&secret,d+i))) return -1;
-        for (int j=0;j<i;j++) if (device(d+i,d+j) && (strict || d[i].stx_ino==d[j].stx_ino)) return -1;
-    }
-    umask(0077);
-    return 0;
-}
-int hf_current(int parent,const uint8_t *s,size_t n,int fd,int volume) {
-    int now=hf_open(parent,s,n,0,volume);
-    if (now<0) return 0;
-    struct statx a,b;
-    int same=!identity(now,&a) && !identity(fd,&b) && a.stx_mnt_id==b.stx_mnt_id &&
-        device(&a,&b) && a.stx_ino==b.stx_ino;
-    close(now);
-    return same;
-}
-int hf_permit(int fd,int write) {
+int hf_access(int fd,int write) {
     struct stat st;
     return !fstat(fd,&st) && !faccessat(fd,"",(write?W_OK:R_OK)|(S_ISDIR(st.st_mode)?X_OK:0),AT_EMPTY_PATH|AT_EACCESS);
 }
-int hf_absent(int fd,const uint8_t *s,size_t n) {
+int hf_leaf_state(int fd,const uint8_t *s,size_t n) {
     struct stat st;
     char p[PATH_MAX];
-    return !leaf(p,s,n) && fstatat(fd,p,&st,AT_SYMLINK_NOFOLLOW)<0 && errno==ENOENT;
+    if (leaf(p,s,n)) return -1;
+    if (fstatat(fd,p,&st,AT_SYMLINK_NOFOLLOW)==0) return 1;
+    return errno==ENOENT ? 0 : -1;
 }

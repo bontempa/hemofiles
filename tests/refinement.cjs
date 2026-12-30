@@ -7,6 +7,7 @@ const { chromium } = require('playwright-core');
 const origin = 'http://127.0.0.1:32180';
 const assets = new Map([
   ['/', 'web/index.html'], ['/app.js', 'web/app.js'], ['/style.css', 'web/style.css'],
+  ['/client.js', 'web/client.js'], ['/client.wasm', 'web/client.wasm'],
   ...['ui.css', 'ui.js', 'search.css', 'search.js'].map(name => ['/hemocore/' + name, 'hemocore/' + name])
 ]);
 const MiB = 2 ** 20;
@@ -33,17 +34,24 @@ async function run(browser, width, mobile, colorScheme) {
     isMobile: mobile, hasTouch: mobile, colorScheme, locale: 'en-US',
     timezoneId: 'America/New_York', serviceWorkers: 'block' });
   const errors = [], reads = [];
-  let polls = 0, releasePoll;
+  let polls = 0, moduleReads = 0, releasePoll, blockVolumes, releaseVolumes;
   const finishCounting = new Promise(done => { releasePoll = done; });
   await context.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin === origin && req.method() === 'GET') {
       const file = assets.get(url.pathname);
+      if (url.pathname === '/client.wasm') {
+        moduleReads++;
+        return route.fulfill({ path: join(__dirname, '..', file), contentType: 'application/wasm' });
+      }
       if (file) return route.fulfill({ path: join(__dirname, '..', file) });
       reads.push(url.pathname + url.search);
-      if (url.pathname === '/api/volumes') return route.fulfill({ json: {
-        open: true, volumes: [{ name: 'Example', total: 100, used: 60, free: 40 }]
-      } });
+      if (url.pathname === '/api/volumes') {
+        await blockVolumes;
+        return route.fulfill({ json: {
+          open: true, volumes: [{ name: 'Example', total: 100, used: 60, free: 40 }]
+        } });
+      }
       if (url.pathname === '/api/list') {
         if (url.searchParams.get('path') === 'Example/Growing') return route.fulfill({ json: { entries: [], writable: true } });
         if (url.searchParams.get('path') === 'Example') {
@@ -198,13 +206,24 @@ async function run(browser, width, mobile, colorScheme) {
     assert(await page.getByText('No matches in searched files', { exact: true }).isVisible());
     assert(await button('Clear filters').isVisible());
     await activate(button('Close search'));
-    await page.getByRole('link', { name: 'Open Growing', exact: true }).click();
+    const folder = page.getByRole('link', { name: 'Open Growing', exact: true });
+    await folder.waitFor();
+    blockVolumes = new Promise(done => { releaseVolumes = done; });
+    const browsing = page.waitForRequest(r => r.url() === origin + '/api/volumes');
+    await folder.click();
+    await browsing;
+    const search = page.locator('#query');
+    await search.fill('Draft typed while opening');
+    releaseVolumes();
     await page.getByText('This folder is empty.', { exact: true }).waitFor();
     assert.equal(await summary(), '0 items');
+    assert.equal(await search.inputValue(), 'Draft typed while opening');
+    assert.equal(moduleReads, 1, 'production list/refinement uses one WASM instance across navigation');
     assert.deepEqual(errors, []);
     console.log(`${width}px ${colorScheme} ${mobile ? 'touch' : 'keyboard'}: PASS — scoped filters, size/date boundaries, incomplete results, sort/reset selection, grep skips and layout`);
   } finally {
     releasePoll();
+    releaseVolumes?.();
     await context.close();
   }
 }

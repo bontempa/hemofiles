@@ -61,6 +61,8 @@ jobs:
           blood test
           blood build --release -o ./hemofiles
           test -x ./hemofiles
+          (cd client && blood check && blood lint && blood test --engine vm)
+          sh client/build.sh
       - name: Package and extract the native build
         id: package
         env:
@@ -73,8 +75,7 @@ jobs:
           fi
           name="hemofiles-$version-linux-$ARCH"
           mkdir dist
-          tar -czf "dist/$name.tar.gz" --transform="s,^,$name/," \
-            hemofiles web hemocore/*.css hemocore/*.js LICENSE THIRD_PARTY.md README.md docs deploy
+          bash .github/scripts/package.sh "$name" "dist/$name.tar.gz"
           tar -xzf "dist/$name.tar.gz" -C "$RUNNER_TEMP"
           echo "APP=$RUNNER_TEMP/$name" >> "$GITHUB_ENV"
       - name: Install Chromium for browser fixtures
@@ -100,6 +101,7 @@ jobs:
           args=()
           if [[ $ARCH == amd64 ]]; then
             node tests/browser.cjs
+            node tests/refinement.cjs
             node tests/selection.cjs
             node tests/sizes.cjs
             args=(--browser)
@@ -145,7 +147,7 @@ jobs:
             --max-time 3 -fsS "$base/healthz") == '{"status":"ok"}' ]]
           docker exec "$cid" test -s /state/token
           [[ $(docker exec "$cid" stat -c '%a' /state/token) == 600 ]]
-          for path in / /app.js /style.css /hemocore/{search,ui}.{css,js}; do
+          for path in / /app.js /client.js /client.wasm /style.css /hemocore/{search,ui}.{css,js}; do
             case "$path" in
               /) asset=web/index.html ;;
               /hemocore/*) asset=${path#/} ;;

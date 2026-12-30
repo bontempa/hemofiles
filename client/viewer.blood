@@ -1,0 +1,220 @@
+namespace files_client
+
+@derive(std.Json)
+priv struct ViewerInput {
+    event: str
+    route: str = ""
+    file: str = ""
+    other: str = ""
+    paths: Vec<str> = []
+    kind: str = ""
+    count: u64 = 0
+    truncated: bool = false
+    same: bool = false
+    language: str = ""
+    pages: u64 = 0
+    size_label: str = ""
+    width: u64 = 0
+    height: u64 = 0
+    key: str = ""
+    composing: bool = false
+    modifier: bool = false
+    in_filter: bool = false
+    directories: Vec<bool> = []
+}
+
+@derive(std.Json)
+priv struct ViewerPlan {
+    mode: str = ""
+    route: str = ""
+    title: str = ""
+    status: str = ""
+    params: Vec<Vec<str>> = []
+    format: str = ""
+    paths: Vec<str> = []
+    download: str = ""
+    revoke_ms: u64 = 0
+    filter: str = ""
+    members: Vec<str> = []
+    focus_filter: bool = false
+}
+
+priv fn viewer_plan(input: ViewerInput) -> ViewerPlan {
+    if input.event == "start" {
+        match input.route {
+            "zip" | "tar" => {
+                if input.paths.len() == 0 || input.paths.len() > 64 { return ViewerPlan {} }
+                let label = if input.route == "zip" { "ZIP" } else { "TAR" }
+                return ViewerPlan { mode: "pack", route: "archive", title: "Download $label", status: "Packing files…",
+                    format: input.route.clone(), paths: input.paths.clone(), download: "selection.${input.route}", revoke_ms: 10000 }
+            },
+            "preview" | "checksum" | "diff" | "view" | "inspect" => {
+                if input.file == "" { return ViewerPlan {} }
+                let title = if input.other != "" { "${input.file} → ${input.other}" } else { input.file.clone() }
+                let params: Vec<Vec<str>> = [["path",input.file.clone()]]
+                if input.other != "" { params.push(["other",input.other.clone()]) }
+                return ViewerPlan { mode: "read", route: input.route.clone(), title, status: "Loading…", params }
+            },
+            _ => return ViewerPlan {}
+        }
+    }
+    if input.event == "key" {
+        return ViewerPlan { focus_filter: !input.composing && ((input.key == "/" && !input.in_filter) || (input.modifier && input.key == "k")) }
+    }
+    if input.event == "image" {
+        return ViewerPlan { status: "${input.width} × ${input.height} pixels" }
+    }
+    if input.event == "image_error" { return ViewerPlan { status: "Cannot display image." } }
+    let cut = if input.truncated { " · Truncated" } else { "" }
+    match input.route {
+        "preview" => ViewerPlan { mode: "image" },
+        "checksum" => ViewerPlan { mode: "checksum", status: "SHA-256 · ${input.size_label}" },
+        "inspect" => {
+            let members: Vec<str> = []
+            if input.directories.len() > 256 { return ViewerPlan {} }
+            for dir in input.directories { members.push(if dir { "Folder" } else { "" }) }
+            ViewerPlan { mode: "archive", members,
+                status: if input.count > 0 { "Archive contents · Read only" } else { "Empty archive" },
+                filter: if input.count > 0 { "Filter archive members" } else { "" } }
+        },
+        "diff" => {
+            let label = if input.same { "Identical text" } else { "Changes" }
+            ViewerPlan { mode: "diff", status: "$label$cut" }
+        },
+        "view" => {
+            match input.kind {
+                "markdown" => ViewerPlan { mode: "markdown", status: "Markdown" },
+                "table" => ViewerPlan { mode: "table", status: "${input.count} rows$cut" },
+                "text" => {
+                    let page_suffix = if input.pages == 1 { "" } else { "s" }
+                    let line_suffix = if input.count == 1 { "" } else { "s" }
+                    let label = if input.pages > 0 { "PDF · ${input.pages} page$page_suffix" } else { input.language.clone() }
+                    ViewerPlan { mode: "source", status: "$label · ${input.count} line$line_suffix$cut" }
+                },
+                _ => ViewerPlan {}
+            }
+        },
+        _ => ViewerPlan {}
+    }
+}
+
+@derive(std.Json)
+priv struct MarkupInput { tag: str, href: str = "", depth: u64 }
+
+@derive(std.Json)
+priv struct MarkupNode { tag: str = "", link: str = "", leaf: bool = false, heading: bool = false }
+
+// Only node names and link intents cross this boundary. The browser also
+// verifies the actual DOM tag, namespace, depth and URL before reconstruction.
+priv fn markup_node(input: MarkupInput) -> MarkupNode {
+    let leaf = input.depth >= 64
+    match input.tag {
+        "a" => {
+            let lower = std.text.ascii_lower_str(input.href)
+            let link = if lower.starts_with("#") { "local" }
+                else if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") { "external" }
+                else { "" }
+            MarkupNode { tag: "a", link, leaf }
+        },
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => MarkupNode { tag: input.tag.clone(), leaf, heading: true },
+        "p" | "b" | "i" | "strong" | "em" | "del" | "ul" | "ol" | "li" | "pre" | "code" | "br" | "hr" | "blockquote" |
+        "table" | "thead" | "tbody" | "tr" | "th" | "td" => MarkupNode { tag: input.tag.clone(), leaf },
+        _ => MarkupNode {}
+    }
+}
+
+@derive(std.Json)
+priv struct Heading { lower: str, categories: str }
+@derive(std.Json)
+priv struct Jumps { headings: Vec<Heading>, fragments: Vec<str> }
+
+// The host supplies browser Unicode case conversion and General_Category /
+// whitespace observations; punctuation, separators and collision rules are policy.
+priv fn heading_key(data: Heading) -> str {
+    let out = std.text.Builder.new()
+    let at: u64 = 0
+    for c in data.lower.chars() {
+        if at >= data.categories.len() { break }
+        let cat = data.categories.byte(at)
+        if cat == 's' { out.push_str("-") }
+        else if cat == 'w' || c == '_' || c == '-' { out.push_char(c) }
+        at += 1
+    }
+    out.finish()
+}
+
+priv fn jump_targets(data: Jumps) -> Vec<u64> {
+    let map = std.BTreeMap.new<str,u64>()
+    let next = std.BTreeMap.new<str,u64>()
+    for i in 0..data.headings.len() {
+        let base = heading_key(data.headings[i])
+        let key = base.clone()
+        if map.contains(key) {
+            let n = next.get_cloned(base) ?? 1u64
+            key = "$base-$n"
+            while map.contains(key) { n += 1; key = "$base-$n" }
+            next.insert(base.clone(),n+1)
+        }
+        map.insert(key,i+1)
+    }
+    let out: Vec<u64> = []
+    for fragment in data.fragments { out.push(map.get_cloned(fragment) ?? 0u64) }
+    out
+}
+
+@derive(std.Json)
+priv struct Hit { line: u64, text: str, start: u64, end: u64 }
+@derive(std.Json)
+priv struct ExcerptInput { matches: Vec<Hit>, more: bool = false }
+@derive(std.Json)
+priv struct ExcerptPlan { lines: Vec<Vec<str>>, more: str }
+
+priv fn excerpt_plan(data: ExcerptInput) -> ExcerptPlan {
+    let lines: Vec<Vec<str>> = []
+    for hit in data.matches {
+        let left = std.text.Builder.new()
+        let mark = std.text.Builder.new()
+        let right = std.text.Builder.new()
+        let i: u64 = 0
+        for c in hit.text.chars() {
+            if i < hit.start { left.push_char(c) }
+            else if i < hit.end { mark.push_char(c) }
+            else { right.push_char(c) }
+            i += 1
+        }
+        lines.push(["${hit.line}",left.finish(),mark.finish(),right.finish()])
+    }
+    ExcerptPlan { lines, more: if data.more { "More matching lines…" } else { "" } }
+}
+
+priv fn source_class(label: str) -> str {
+    match label {
+        "+" => "Addition",
+        "-" => "Deletion",
+        "Keyword" | "Function" | "Info" | "Property" | "StringLit" | "Comment" | "Number" | "Type" | "Operator" |
+        "Plain" | "Space" | "Punctuation" | "Variable" | "Constant" | "Parameter" | "Addition" | "Deletion" => label.clone(),
+        _ => ""
+    }
+}
+
+test "preview result and archive policies retain labels and reject unknown routes" {
+    let packed = viewer_plan(ViewerInput { event: "start", route: "tar", paths: ["SSD/報告"] })
+    assert packed.route == "archive" && packed.download == "selection.tar" && packed.paths[0] == "SSD/報告"
+    assert viewer_plan(ViewerInput { event: "start", route: "logout", file: "anything" }).mode == ""
+    let preview = viewer_plan(ViewerInput { event: "result", route: "view", kind: "text", pages: 1, count: 2, truncated: true })
+    assert preview.status == "PDF · 1 page · 2 lines · Truncated"
+    assert viewer_plan(ViewerInput { event: "result", route: "inspect" }).filter == ""
+}
+
+test "markdown allowlist and heading collisions do not enable unsafe links" {
+    assert markup_node(MarkupInput { tag: "script", depth: 0 }).tag == ""
+    assert markup_node(MarkupInput { tag: "a", href: "javascript:foo", depth: 0 }).link == ""
+    assert markup_node(MarkupInput { tag: "a", href: "HTTPS://example.invalid", depth: 64 }).leaf
+    let result = jump_targets(Jumps { headings: [Heading { lower: "é", categories: "w" }, Heading { lower: "é-1", categories: "w.w" }, Heading { lower: "é", categories: "w" }], fragments: ["é-2", "é", "é-1", "é"] })
+    assert result == [3u64,0u64,2u64,1u64]
+}
+
+test "excerpt offsets count Unicode code points, not UTF16 or UTF8 units" {
+    let result = excerpt_plan(ExcerptInput { matches: [Hit { line: 42, text: "a🔎é界", start: 1, end: 4 }], more: true })
+    assert result.lines[0] == ["42","a","🔎é","界"] && result.more != ""
+}

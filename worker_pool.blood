@@ -1,0 +1,50 @@
+namespace hemofiles
+
+// One writer and four independent read workers in the authenticated acceptor.
+priv struct Workers { pids: [i32; 5] = [0,0,0,0,0] }
+
+priv fn reap(mut pool: Workers) needs { Linux } {
+    for i in 0..pool.pids.len() {
+        if pool.pids[i] != 0 && Linux.child_done(pool.pids[i]) == 1 { pool.pids[i] = 0 }
+    }
+}
+
+priv fn revoke(mut pool: Workers) needs { Linux } {
+    reap(mut pool)
+    for pid in pool.pids { if pid != 0 { Linux.child_kill(pid) } }
+}
+
+priv fn worker_slot(pool: Workers, reader: bool) -> Option<u64> {
+    if !reader { return if pool.pids[0] == 0 { .Some(0u64) } else { .None } }
+    for i in 1..pool.pids.len() { if pool.pids[i] == 0 { return .Some(i) } }
+    .None
+}
+
+// Return 0 to dispatch in the acceptor, 1 in the isolated child, 2 if
+// the parent handed off the client, or -1 if the request could not be admitted.
+priv fn start_job(listeners: Sockets, mut pool: Workers, reader: bool, writer: bool) -> i32 needs { Linux } {
+    reap(mut pool)
+    if !reader {
+        // A client can receive its reply just before the previous child exits.
+        for _i in 0..30 {
+            if pool.pids[0] == 0 { break }
+            Linux.child_pause(1000)
+            reap(mut pool)
+        }
+        if pool.pids[0] != 0 { return -1 }
+    }
+    if !reader && !writer { return 0 }
+    let slot = worker_slot(pool,reader) ?? return -1
+    let child = Linux.child_start(listeners.app,listeners.health,listeners.tailnet,if reader { 224u64*1024*1024 } else { 0u64 })
+    if child < 0 { return -1 }
+    if child == 0 { return 1 }
+    pool.pids[slot] = child
+    2
+}
+
+test "reader worker admission never borrows the writer slot" {
+    assert worker_slot(Workers { pids: [0,1,2,3,4] },true) is .None
+    assert worker_slot(Workers { pids: [0,1,2,3,4] },false) is .Some(0)
+    assert worker_slot(Workers { pids: [1,2,3,0,0] },true) is .Some(3)
+    assert worker_slot(Workers { pids: [1,2,3,0,0] },false) is .None
+}

@@ -1,22 +1,33 @@
 namespace hemofiles
 
 priv extern service Linux {
-    fn roots(parent: i32, key: i32, a: i32, b: i32, c: i32, strict: i32) -> i32 = "hf_roots";
-    fn current(parent: i32, name: [u8], fd: i32, volume: i32) -> i32 = "hf_current";
-    fn absent(fd: i32, name: [u8]) -> i32 = "hf_absent";
-    fn permit(fd: i32, writing: i32) -> i32 = "hf_permit";
-    fn credentials(fd: i32) -> i32 = "hf_load";
-    fn password(user: [u8], secret: [u8]) -> i32 = "hf_password";
-    fn lan(fd: i32, device: [u8], ip: [u8], prefix: u32, phase: i32) -> u32 = "hf_lan";
-    fn local(fd: i32) -> i32 = "hf_local";
-    fn tailnet_listen(addr: [u8], devices: [u8], port: u32) -> i32 = "hf_tailnet_listen";
-    fn tailnet_peer(fd: i32, addr: [u8], devices: [u8]) -> u32 = "hf_tailnet_peer";
-    fn poll(app: i32, health: i32, tailnet: i32) -> i32 = "hf_poll";
-    fn job(listener: i32, health: i32, tailnet: i32, mode: i32) -> i32 = "hf_job";
+    fn identity(fd: i32, mut info: [u64]) -> i32 = "hf_identity";
+    fn private_info(fd: i32, mut info: [i64]) -> i32 = "hf_private_info";
+    fn leaf_state(fd: i32, name: [u8]) -> i32 = "hf_leaf_state";
+    fn access(fd: i32, writing: i32) -> i32 = "hf_access";
+    fn lock(fd: i32) -> i32 = "hf_lock";
+    fn private_umask() = "hf_private_umask";
+    fn wipe(mut bytes: [u8]) = "hf_wipe";
+    fn login_clear() = "hf_login_clear";
+    fn bcrypt_probe(setting: [u8]) -> i32 = "hf_bcrypt_probe";
+    fn login_store(user: [u8], setting: [u8]) -> i32 = "hf_login_store";
+    fn bcrypt_match(user: [u8], secret: [u8]) -> i32 = "hf_bcrypt_match";
+    fn ipv4(text: [u8]) -> u32 = "hf_ipv4";
+    fn endpoint(fd: i32, peer: i32) -> u32 = "hf_endpoint";
+    fn interface(device: [u8], ip: u32, mut info: [u32]) -> i32 = "hf_interface";
+    fn ifindex(device: [u8]) -> u32 = "hf_ifindex";
+    fn bind_device(fd: i32, device: [u8]) -> i32 = "hf_bind_device";
+    fn bound_device(fd: i32, mut device: [u8]) -> i32 = "hf_bound_device";
+    fn freebind_listen(ip: u32, port: u16) -> i32 = "hf_freebind_listen";
+    fn ingress(fd: i32) -> u32 = "hf_ingress";
+    fn poll_ready(app: i32, health: i32, tailnet: i32) -> i32 = "hf_poll_ready";
+    fn child_start(listener: i32, health: i32, tailnet: i32, budget: u64) -> i32 = "hf_child_start";
+    fn child_done(pid: i32) -> i32 = "hf_child_done";
+    fn child_kill(pid: i32) = "hf_child_kill";
+    fn child_pause(us: u32) = "hf_child_pause";
     fn finish() = "hf_finish";
-    fn revoke() = "hf_revoke";
-    fn open(parent: i32, path: [u8], dir: i32, volume: i32) -> i32 = "hf_open";
-    fn cache(parent: i32, a: i32, b: i32, c: i32, location: [u8]) -> i32 = "hf_cache";
+    fn open(parent: i32, path: [u8], dir: i32) -> i32 = "hf_open";
+    fn open_mount_leaf(parent: i32, path: [u8], dir: i32) -> i32 = "hf_open_mount_leaf";
     fn close(fd: i32) = "hf_close";
     fn reader(fd: i32) -> i32 = "hf_reader";
     fn stat(fd: i32, mut info: [i64]) -> i32 = "hf_stat";
@@ -26,6 +37,10 @@ priv extern service Linux {
     fn end(handle: u64) = "hf_end";
     fn next(handle: u64, mut name: [u8]) -> i32 = "hf_next";
     fn read(fd: i32, mut bytes: [u8], offset: u64) -> i64 = "hf_read";
+    fn fs_type(fd: i32) -> u32 = "hf_fs_type";
+    fn lease_read(fd: i32) -> i32 = "hf_lease_read";
+    fn lease_valid(fd: i32) -> i32 = "hf_lease_valid";
+    fn lease_drop(fd: i32) = "hf_lease_drop";
     fn write(fd: i32, bytes: [u8]) -> i64 = "hf_write";
     fn temp(fd: i32) -> i32 = "hf_temp";
     fn sync(fd: i32) -> i32 = "hf_sync";
@@ -49,7 +64,7 @@ priv struct Store {
 priv fn online(store: Store) -> bool needs { Linux } {
     let names = volumes()
     for i in 0..names.len() {
-        if Linux.current(store.parent,names[i],store.disks[i],1) == 0 { return false }
+        if !current(store.parent,names[i],store.disks[i],true) { return false }
     }
     true
 }
@@ -82,9 +97,9 @@ priv fn lookup(store: Store, path: str, dir: i32) -> i32 needs { Linux } {
     if !valid(path, false) { return -1 }
     let names = volumes()
     for i in 0..names.len() {
-        if path == names[i] { return Linux.open(store.disks[i], ".", dir, 0) }
+        if path == names[i] { return Linux.open(store.disks[i], ".", dir) }
         if path.starts_with("${names[i]}/") {
-            return Linux.open(store.disks[i], path[names[i].len()+1..], dir, 0)
+            return Linux.open(store.disks[i], path[names[i].len()+1..], dir)
         }
     }
     -1

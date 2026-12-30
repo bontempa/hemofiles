@@ -8,6 +8,7 @@ const { chromium } = require('playwright-core');
 const origin = 'http://127.0.0.1:32179';
 const assets = new Map([
   ['/', 'web/index.html'], ['/app.js', 'web/app.js'], ['/style.css', 'web/style.css'],
+  ['/client.js', 'web/client.js'], ['/client.wasm', 'web/client.wasm'],
   ...['ui.css', 'ui.js', 'search.css', 'search.js'].map(name => ['/hemocore/' + name, 'hemocore/' + name])
 ]);
 const path = name => `Example/${name}`;
@@ -27,9 +28,10 @@ async function selection(browser, width, mobile) {
     if (url.origin === origin) {
       if (req.method() === 'GET') {
         const file = assets.get(url.pathname);
+        if (url.pathname === '/client.wasm') return route.fulfill({ path: join(__dirname, '..', file), contentType: 'application/wasm' });
         if (file) return route.fulfill({ path: join(__dirname, '..', file) });
         if (url.pathname === '/api/volumes') return route.fulfill({ json: {
-          volumes: [{ name: 'Example', total: 100, free: 40 }]
+          open: true, volumes: [{ name: 'Example', total: 100, used: 60, free: 40 }]
         } });
         if (url.searchParams.get('path') === 'Example') {
           if (url.pathname === '/api/list') return route.fulfill({ json: { entries, writable: true, omitted: 1 } });
@@ -65,7 +67,7 @@ async function selection(browser, width, mobile) {
   }
   try {
     await page.goto(origin);
-    await page.getByText('1 protected or linked item not shown', { exact: true }).waitFor();
+    await page.getByText(/1 protected or linked item not shown/).waitFor();
     await checkbox('Locked.txt').waitFor();
     assert.equal(await invert.count(), 0);
     await activate(checkbox('Archive'));
@@ -95,7 +97,7 @@ async function selection(browser, width, mobile) {
     await activate(button('Search'));
     await page.getByText('Results for “Draft”', { exact: true }).waitFor();
     await checkbox(keep).waitFor();
-    await page.getByText('Some folders were skipped or changed', { exact: true }).waitFor();
+    await page.getByText(/Some folders were skipped or changed/).waitFor();
     assert.equal(await page.locator('tbody tr').count(), 3);
     await selected([]);
     await activate(checkbox(keep));

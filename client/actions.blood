@@ -1,0 +1,283 @@
+namespace files_client
+
+priv fn split_parent(path: str) -> str {
+    let parts = path.split("/")
+    let parent = ""
+    for i in 0..(parts.len()-1) {
+        if i > 0 { parent.push("/") }
+        parent.push(parts[i])
+    }
+    parent
+}
+
+priv fn has_ext(path: str, suffixes: [str]) -> bool {
+    for ext in suffixes { if path.ends_with(ext) { return true } }
+    false
+}
+
+priv fn image(path: str) -> bool {
+    has_ext(path,[".png",".jpg",".jpeg",".webp",".gif",".bmp",".svg",".tif",".tiff",".tga"])
+}
+priv fn archive(path: str) -> bool {
+    has_ext(path,[".zip",".tar",".tgz",".txz",".tar.gz",".tar.xz",".tar.zst",".tar.lz4"])
+}
+priv fn text(path: str) -> bool {
+    !image(path) && !archive(path) && !has_ext(path,[".pdf",".mp3",".mp4",".mkv",".avi",".ogg",".flac",".wav",".mov",".webm",".heic",".avif",".tif",".tiff",".ico",".bin",".exe",".so",".db",".sqlite",".doc",".docx",".xls",".xlsx",".ppt",".pptx",".7z",".rar",".gz",".xz",".zst",".lz4"])
+}
+
+@derive(std.Json)
+priv struct ListedPath {
+    path: str
+    dir: bool = false
+    writable: bool = false
+}
+@derive(std.Json)
+priv struct Selection {
+    selected: Vec<str>
+    rows: Vec<ListedPath>
+    event: str = ""
+    target: str = ""
+    checked: bool = false
+}
+@derive(std.Json)
+priv struct SelectionView {
+    paths: Vec<str> = []
+    preview: str = ""
+    inspect: bool = false
+    checksum: bool = false
+    compare: bool = false
+    pack: bool = false
+    locked: bool = false
+    rename: bool = false
+    checked: bool = false
+    mixed: bool = false
+    empty: bool = false
+    label: str = ""
+    focus_all: bool = false
+}
+
+priv fn selection(input: Selection) -> SelectionView {
+    let paths: Vec<str> = []
+    if input.event == "all" || input.event == "invert" {
+        for row in input.rows {
+            if input.event == "all" || !input.selected.contains(row.path) { paths.push(row.path.clone()) }
+        }
+    } else if input.event != "clear" {
+        for p in input.selected {
+            if input.event != "row" || input.checked || p != input.target { paths.push(p.clone()) }
+        }
+        if input.event == "row" && input.checked && !paths.contains(input.target) {
+            for row in input.rows { if row.path == input.target { paths.push(input.target.clone()); break } }
+        }
+    }
+    let view = SelectionView {}
+    let folder = false
+    for row in input.rows {
+        if paths.contains(row.path) {
+            if row.dir { folder = true }
+            if !row.writable { view.locked = true }
+        }
+    }
+    let n = paths.len()
+    let one = n == 1 && !folder && paths[0] != ""
+    if one {
+        let path = std.text.ascii_lower_str(paths[0])
+        if image(path) { view.preview = "preview" }
+        else if text(path) || path.ends_with(".pdf") { view.preview = "view" }
+        view.inspect = archive(path)
+        view.checksum = true
+    }
+    view.compare = n == 2 && !folder && text(std.text.ascii_lower_str(paths[0])) && text(std.text.ascii_lower_str(paths[1]))
+    view.pack = !folder && n <= 64
+    view.rename = n == 1 && !view.locked
+    view.checked = n > 0 && n == input.rows.len()
+    view.mixed = n > 0 && n < input.rows.len()
+    view.empty = input.rows.is_empty()
+    view.focus_all = !view.empty && (input.event == "clear" || (input.event == "invert" && n == 0))
+    view.label = if view.locked { "$n selected · Read-only" } else { "$n selected" }
+    view.paths = paths
+    view
+}
+
+@derive(std.Json)
+priv struct ActionItem {
+    name: str
+    path: str = ""
+}
+
+@derive(std.Json)
+priv struct Action {
+    op: str
+    folder: str
+    items: Vec<ActionItem>
+    value: str = ""
+}
+
+@derive(std.Json)
+priv struct Prompt {
+    title: str
+    action: str
+    detail: str
+    hint: str
+    editing: bool
+    destination: bool
+    browse: bool
+    remove: bool
+    rename: bool
+}
+
+priv fn verb(op: str) -> str {
+    match op { "mkdir" => "New folder", "rename" => "Rename", "move" => "Move", "copy" => "Copy", "delete" => "Delete", "upload" => "Upload", _ => "" }
+}
+priv fn destination(op: str) -> bool { op == "copy" || op == "move" }
+priv fn editing(op: str) -> bool { op == "mkdir" || op == "rename" || destination(op) }
+
+priv fn prompt(input: Action) -> Prompt {
+    let target = destination(input.op)
+    let upload = input.op == "upload"
+    let remove = input.op == "delete"
+    let title = verb(input.op)
+    let detail = if input.op == "mkdir" { input.folder.clone() } else { "" }
+    if input.op != "mkdir" {
+        if upload { detail.push("To ${input.folder}\n") }
+        for i in 0..input.items.len() {
+            if i > 0 { detail.push("\n") }
+            detail.push(if upload { input.items[i].name } else { input.items[i].path })
+        }
+    }
+    let hint = if remove { "Only files and empty folders can be deleted. This is permanent. There is no trash or undo." }
+        else if target { "Example: HDD-Storage/Archive. Existing items won’t be replaced." }
+        else { "Existing items won’t be replaced." }
+    if input.op == "move" { hint.push(" Across drives, the original stays in a .hf-recovery-… folder beside its old path until manually cleared.") }
+    let action = if remove { "Delete permanently" } else if input.op == "mkdir" { "Create folder" } else { title.clone() }
+    Prompt { title, action, detail, hint, editing: editing(input.op), destination: target, browse: target || upload, remove, rename: input.op == "rename" }
+}
+
+@derive(std.Json)
+priv struct ActionStep {
+    route: str
+    name: str
+    path: str
+    to: str = ""
+    confirm: bool = false
+    raw: bool = false
+    affected: Vec<str> = []
+}
+@derive(std.Json)
+priv struct ActionPlan {
+    error: str = ""
+    cancellable: bool = false
+    steps: Vec<ActionStep> = []
+}
+
+priv fn plan(input: Action) -> ActionPlan {
+    let target = destination(input.op)
+    let cancellable = target || input.op == "upload"
+    if verb(input.op) == "" { return ActionPlan { error: "Unknown action." } }
+    if editing(input.op) {
+        let parts = input.value.split("/")
+        let valid = target || parts.len() == 1
+        for part in parts { if part == "" || part == "." || part == ".." { valid = false } }
+        if !valid {
+            return ActionPlan { error: if target { "Enter a volume and optional folders without a leading or trailing slash." }
+                else { "Enter a single name without slashes, other than . or .." } }
+        }
+    }
+    let out = ActionPlan { cancellable }
+    if input.op == "mkdir" {
+        out.steps.push(ActionStep { route: "mkdir", name: input.value.clone(), path: "${input.folder}/${input.value}", affected: [input.folder.clone()] })
+        return out
+    }
+    for item in input.items {
+        let step = ActionStep { route: input.op.clone(), name: item.name.clone(), path: item.path.clone(), affected: [input.folder.clone()] }
+        if target {
+            step.to = "${input.value}/${item.name}"
+            step.affected = [split_parent(item.path),input.value.clone()]
+        } else if input.op == "rename" {
+            step.route = "move"
+            step.to = "${split_parent(item.path)}/${input.value}"
+        } else if input.op == "delete" { step.confirm = true }
+        else if input.op == "upload" { step.path = "${input.folder}/${item.name}"; step.raw = true }
+        out.steps.push(step)
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct ActionResult {
+    op: str
+    error: str
+    item: str = ""
+    check_paths: bool
+    stopped: bool
+    same_folder: bool
+    done: u64
+    total: u64
+    affected: Vec<str>
+    recovery: Vec<str>
+}
+@derive(std.Json)
+priv struct ActionOutcome {
+    error: str = ""
+    discard: bool = false
+    summary: str = ""
+    verify: bool = false
+    toast: bool = false
+    notice: bool = false
+    folders: Vec<str> = []
+}
+
+priv fn finish(input: ActionResult) -> ActionOutcome {
+    let failed = input.error != ""
+    let failure = if failed { "${input.item}: ${input.error}" } else { "" }
+    let verify = input.check_paths || input.stopped
+    if failed && input.done == 0 && !verify && input.same_folder { return ActionOutcome { error: failure } }
+    let out = ActionOutcome { discard: !failed, verify }
+    let done = input.done
+    let total = input.total
+    out.summary = if input.stopped { "Stop requested. $done of $total confirmed complete." }
+        else if failed { "$done of $total completed. Stopped at $failure" } else { "${verb(input.op)} complete." }
+    if !input.recovery.is_empty() {
+        out.summary.push(" Originals retained: ")
+        for i in 0..input.recovery.len() {
+            if i > 0 { out.summary.push("; ") }
+            out.summary.push(input.recovery[i])
+        }
+    }
+    if verify {
+        for folder in input.affected { if !out.folders.contains(folder) { out.folders.push(folder.clone()) } }
+        if !input.recovery.is_empty() { out.summary.push(" ·") }
+        out.summary.push(if input.op == "upload" { " Inspect the destination before retrying." } else { " Inspect the source and destination before retrying." })
+        out.summary.push(" The last transfer may have changed files.")
+    } else {
+        out.toast = !failed && input.recovery.is_empty()
+        out.notice = failed || !input.recovery.is_empty()
+    }
+    out
+}
+
+test "selection derives preview, archive admission and write boundaries" {
+    let rows: Vec<ListedPath> = [ListedPath { path: "Example/a.tar.lz4" },ListedPath { path: "Example/b.PdF", writable: true }]
+    let one = selection(Selection { rows: rows.clone(), selected: ["Example/a.tar.lz4"] })
+    assert one.inspect && one.checksum && one.locked && !one.rename && one.mixed && one.preview == ""
+    let other = selection(Selection { rows, selected: one.paths.clone(), event: "invert" })
+    assert other.preview == "view" && other.rename && !other.inspect && !other.compare
+}
+
+test "transfer planning refuses malformed targets and preserves operation order" {
+    let items: Vec<ActionItem> = [ActionItem { name: "one", path: "Alpha/one" }, ActionItem { name: "two", path: "Beta/two" }]
+    let input = Action { op: "copy", folder: "Example", items, value: "Gamma/../Other" }
+    assert !plan(input).error.is_empty()
+    input.value = "Gamma/Other"
+    let valid = plan(input)
+    assert valid.steps.len() == 2 && valid.steps[0].to == "Gamma/Other/one" && valid.steps[1].affected[0] == "Beta"
+}
+
+test "lost transfer response checks folders once and does not invite replay" {
+    let base = ActionResult { op: "copy", error: "Network error", item: "one", check_paths: true, stopped: false,
+        same_folder: true, done: 0, total: 2, affected: ["Alpha","Alpha"], recovery: [] }
+    let result = finish(base)
+    assert result.verify && result.folders.len() == 1 && result.error == "" && !result.toast
+    base.check_paths = false
+    assert finish(base).error == "one: Network error"
+}

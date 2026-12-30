@@ -1,25 +1,25 @@
 Package {
     name: "hemofiles"
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
     entry: "hemofiles.main"
     deps: [
-        Dep { name: "watch", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/watch" }, caps: [.Clock, .Env, .Fs], allow_ffi: true },
-        Dep { name: "kv", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/kv" }, caps: [.Fs] },
-        Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/fuzzy" } },
-        Dep { name: "regex", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/regex" } },
-        Dep { name: "walk", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/walk" }, caps: [.Env, .Fs], allow_ffi: true },
-        Dep { name: "zip", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/zip" } },
-        Dep { name: "tar", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/tar" } },
-        Dep { name: "image", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/image" } },
-        Dep { name: "syntax", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/syntax" } },
-        Dep { name: "md", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/md" } },
-        Dep { name: "csv", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/csv" } },
-        Dep { name: "pdf", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/pdf" } },
-        Dep { name: "diff", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/diff" }, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] },
-        Dep { name: "svg", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/svg" } },
-        Dep { name: "xml", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/xml" } },
-        Dep { name: "xz", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/xz" } },
-        Dep { name: "lz4", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/lz4" } }
+        Dep { name: "watch", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/watch" }, caps: [.Clock, .Env, .Fs], allow_ffi: true },
+        Dep { name: "kv", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/kv" }, caps: [.Fs] },
+        Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/fuzzy" } },
+        Dep { name: "regex", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/regex" } },
+        Dep { name: "walk", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/walk" }, caps: [.Env, .Fs], allow_ffi: true },
+        Dep { name: "zip", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/zip" } },
+        Dep { name: "tar", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/tar" } },
+        Dep { name: "image", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/image" } },
+        Dep { name: "syntax", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/syntax" } },
+        Dep { name: "md", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/md" } },
+        Dep { name: "csv", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/csv" } },
+        Dep { name: "pdf", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/pdf" } },
+        Dep { name: "diff", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/diff" }, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] },
+        Dep { name: "svg", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/svg" } },
+        Dep { name: "xml", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/xml" } },
+        Dep { name: "xz", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/xz" } },
+        Dep { name: "lz4", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/lz4" } }
     ]
     ffi: Ffi { symbols: ["hf_*"], linux: Link { c_sources: ["linux.c", "workers.c", "lan.c", "tailnet.c", "login.c"], libs: ["crypt", "sodium"] } }
 }

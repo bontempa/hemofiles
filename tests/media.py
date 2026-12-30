@@ -18,13 +18,19 @@ from test_acceptance import Hemofiles, HDD, REPO, HOST, stop, request
 
 class Media(Hemofiles):
     def test_media(self):
+        status, headers, _ = request(self.port, 'GET', '/')
+        self.assertEqual(status, 200)
+        csp = headers['Content-Security-Policy']
+        self.assertIn("; script-src 'self' 'wasm-unsafe-eval';", csp)
+        self.assertNotIn("'unsafe-eval'", csp)
         for asset, mime in [('hemocore/search.js', 'text/javascript'), ('hemocore/search.css', 'text/css'),
                             ('hemocore/ui.js', 'text/javascript'), ('hemocore/ui.css', 'text/css')]:
             status, headers, body = request(self.port, 'GET', '/' + asset)
             self.assertEqual(status, 200)
             self.assertEqual(headers.get_content_type(), mime)
             self.assertEqual(body, (REPO / asset).read_bytes())
-        for source in ('', 'index.blood', 'SHA256SUMS', 'search.js/', 'ui.css/', 'ui.blood', '../package.blood'):
+            self.assertNotIn('wasm-unsafe-eval', headers['Content-Security-Policy'])
+        for source in ('', 'index.blood', 'SHA256SUMS', 'search.js/', 'ui.css/', 'ui.blood', 'browser.wasm', '../package.blood'):
             self.assertEqual(request(self.port, 'GET', '/hemocore/' + source)[0], 404)
         disk = self.root / HDD
         files = {'first.txt': b'hello', 'été.bin': bytes(range(256)), 'empty': b''}
@@ -140,6 +146,29 @@ class Media(Hemofiles):
             name = 'picture.' + ext
             Image.new('RGB', (48, 32), 'green').save(disk/name)
             self.assertEqual(Image.open(io.BytesIO(read(name, route='preview')[1])).size, (48, 32))
+        for ext, opts in [('tif', {'compression': 'tiff_adobe_deflate'}),
+                          ('tiff', {}), ('tga', {'compression': 'tga_rle'})]:
+            name = f'picture.{ext}'
+            Image.new('RGB', (2000, 1000), (23, 101, 191)).save(disk/name, **opts)
+            headers, wire = read(name, route='preview')
+            self.assertEqual(headers['Content-Type'], 'image/png')
+            pic = Image.open(io.BytesIO(wire)).convert('RGB')
+            self.assertEqual(pic.size, (1600, 800))
+            self.assertEqual(pic.getpixel((750, 400)), (23, 101, 191))
+            original = (disk/name).read_bytes()
+            (disk/f'truncated.{ext}').write_bytes(original[:len(original)//2])
+            read(f'truncated.{ext}', True, 'preview')
+            (disk/f'imposter.{ext}').write_bytes((disk/'picture.png').read_bytes())
+            read(f'imposter.{ext}', True, 'preview')
+            with (disk/f'huge.{ext}').open('wb') as f:
+                f.write(original)
+                f.truncate(33554433)
+            read(f'huge.{ext}', True, 'preview')
+        for ext, compression in [('tiff', 'tiff_adobe_deflate'), ('tga', 'tga_rle')]:
+            name = f'pixels.{ext}'
+            Image.new('L', (8001, 5000)).save(disk/name, compression=compression)
+            self.assertLess((disk/name).stat().st_size, 33554432)
+            read(name, True, 'preview')
         (disk/'picture.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="40">'
                                         '<rect width="64" height="40" fill="red"/></svg>')
         headers, wire = read('picture.svg', route='preview')

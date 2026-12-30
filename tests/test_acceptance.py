@@ -229,6 +229,7 @@ class Hemofiles(unittest.TestCase):
             stat = os.statvfs(self.root / v['name'])
             self.assertEqual(v['total'], stat.f_blocks * stat.f_frsize)
             self.assertTrue(0 <= v['free'] <= v['total'])
+            self.assertTrue(0 <= v['used'] <= v['total'] - v['free'])
 
     def test_listing_and_deep_search(self):
         scope = HDD + '/catalog'
@@ -296,6 +297,56 @@ class Hemofiles(unittest.TestCase):
         empty = EMMC + '/empty.bin'
         self.call('upload', path=empty, post=b'')
         self.assertEqual(self.call('download', path=empty)[1], b'')
+
+    def test_if_range(self):
+        path = EMMC + '/resume.bin'
+        file = self.root / path
+        data = bytes(range(256)) * 300
+        file.write_bytes(data)
+        try:
+            headers, body = self.call('download', path=path, status=200)
+            self.assertEqual(body, data)
+            tag = headers['ETag']
+            self.assertIsNotNone(tag, 'fixture must return a strong validator')
+            self.assertRegex(tag, r'^"[^"]+"$')
+            self.assertEqual(headers['Accept-Ranges'], 'bytes')
+
+            def read(value, status, interval='bytes=20001-'):
+                return self.call('download', path=path, status=status,
+                                 reject=status >= 400,
+                                 headers={'Range': interval, 'If-Range': value})
+
+            headers, prefix = read(tag, 206, 'bytes=0-20000')
+            self.assertEqual(headers['ETag'], tag)
+            headers, suffix = read(tag, 206)
+            self.assertEqual(headers['ETag'], tag)
+            self.assertEqual(headers['Content-Range'], f'bytes 20001-{len(data)-1}/{len(data)}')
+            self.assertEqual(prefix + suffix, data)
+            headers, _ = read(tag, 416, 'bytes=999999-')
+            self.assertEqual(headers['Content-Range'], f'bytes */{len(data)}')
+            for invalid in ('W/'+tag, '', f'{tag}, {tag}', 'Wed, 21 Oct 2015 07:28:00 GMT'):
+                headers, body = read(invalid, 200)
+                self.assertNotIn('Content-Range', headers)
+                self.assertEqual(body, data)
+
+            # Same inode and size, with mtime restored after changing bytes.
+            old = file.stat()
+            changed = data[::-1]
+            file.write_bytes(changed)
+            os.utime(file, ns=(old.st_atime_ns, old.st_mtime_ns))
+            headers, body = read(tag, 200, 'bytes=999999-')
+            self.assertNotIn('Content-Range', headers)
+            self.assertNotEqual(headers['ETag'], tag)
+            self.assertEqual(body, changed)
+
+            # A writer already holding the file prevents a stable read lease.
+            with file.open('r+b'):
+                unstable, body = read(headers['ETag'], 200)
+                self.assertNotIn('ETag', unstable)
+                self.assertNotIn('Content-Range', unstable)
+                self.assertEqual(body, changed)
+        finally:
+            file.unlink()
 
     def test_containment(self):
         box = self.root / HDD / 'containment'

@@ -48,6 +48,35 @@ async function exercise(browser,width) {
     assert.equal(navigationReads,0);
     assert(await page.locator('#viewer').isVisible());
     await check('markdown'); await close(); await page.click('#clear');
+    // Bypass only the server's sanitization here; keep the shipping WASM and
+    // browser reconstruction in the path and exercise their separate boundary.
+    await page.unroute('**/api/view?*');
+    const raw=`<p><a href="#caf%C3%A9-2" id="forged">Second café</a>
+      <a href="#cafe%CC%81">Decomposed</a> <a href="#%F0%90%90%A8-%CE%BF%CF%82">Astral and Greek</a>
+      <a href="#%FF">Malformed</a> <a href=" JAVASCRIPT:void(0)">Unsafe</a>
+      <a href="HTTPS://example.invalid/" onclick="window.pwned=true">Safe</a></p>
+      <script>window.pwned=true</script><img src="https://example.invalid/pixel">
+      <svg><foreignObject><h2>Discard subtree</h2></foreignObject></svg>
+      <h2>Café</h2><h2>Café-1</h2><h2>CAFÉ</h2><h2>Café</h2><h2>𐐀　ΟΣ</h2>`;
+    await page.route('**/api/view?*',r=>r.fulfill({json:{kind:'markdown',html:raw}}));
+    await select('guide.md'); await page.click('#preview');
+    for(const [button,heading] of [['Second café','CAFÉ'],['Decomposed','Café'],['Astral and Greek','𐐀　ΟΣ']]) {
+      await page.getByRole('button',{name:button}).press('Enter');
+      assert.equal(await page.evaluate(()=>document.activeElement.textContent),heading);
+    }
+    assert.equal(await page.locator('#viewBody script,#viewBody img,#viewBody svg,#viewBody [onclick],#viewBody [id]').count(),0);
+    assert.equal(await page.locator('#viewBody a[href]').count(),1);
+    assert.equal(await page.getByRole('link',{name:'Safe'}).getAttribute('rel'),'noopener noreferrer');
+    assert.equal(await page.getByRole('button',{name:'Malformed'}).count(),0);
+    assert.equal(page.url(),route);
+    assert.deepEqual(external,[]);
+    await close(); await page.unroute('**/api/view?*');
+    let replies=0;
+    await page.route('**/api/view?*',r=>{ replies++; return r.fulfill({status:503,json:{error:'Busy'}}); });
+    await page.click('#preview');
+    await page.getByText('Busy',{exact:true}).waitFor();
+    assert.equal(replies,4,'initial request plus three retries');
+    await close(); await page.unroute('**/api/view?*'); await page.click('#clear');
     await select('grid.csv'); await page.click('#preview');
     await page.waitForSelector('#viewBody td:nth-child(4)');
     await check('table'); await close(); await page.click('#clear');

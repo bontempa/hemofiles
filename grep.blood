@@ -125,7 +125,7 @@ priv fn grep_child(store: Store, fd: i32, folder: GrepDir, name: str, glob: str,
     if !safe_name(name) { return false }
     let path = "${folder.path}/$name"
     if path.len() > 4095 || excluded(path) { return false }
-    let child = Linux.open(fd,name,0,0)
+    let child = Linux.open(fd,name,0)
     if child < 0 { return false }
     defer Linux.close(child)
     let m = [0i64; 8]

@@ -6,12 +6,13 @@
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <errno.h>
 
 // Codec limits are per buffer. Bound aggregate growth in each read worker
 // as well, without charging the inherited session's address space twice.
-static int limit_reader(void) {
+static int limit_reader(uint64_t budget) {
     struct rlimit limit;
     long pages, size=sysconf(_SC_PAGESIZE);
     FILE *stat=fopen("/proc/self/statm","r");
@@ -19,34 +20,21 @@ static int limit_reader(void) {
     int ok=fscanf(stat,"%ld",&pages);
     fclose(stat);
     if (ok!=1 || pages<0 || size<=0 || getrlimit(RLIMIT_AS,&limit)) return -1;
-    rlim_t cap=(rlim_t)pages*size+224*1024*1024;
+    if ((uint64_t)pages > (UINT64_MAX-budget)/(uint64_t)size) return -1;
+    rlim_t cap=(uint64_t)pages*(uint64_t)size+budget;
     if (limit.rlim_cur<=cap) return 0;
     limit.rlim_cur=cap;
     return setrlimit(RLIMIT_AS,&limit);
 }
 
-static pid_t jobs[5]; // first slot is the sole writer
-static void reap(void) {
-    for (int i=0;i<5;i++) if (jobs[i]) {
-        pid_t r=waitpid(jobs[i],NULL,WNOHANG);
-        if (r>0 || (r<0 && errno==ECHILD)) jobs[i]=0;
-    }
+int hf_child_done(int32_t pid) {
+    if (pid<=0) return 0;
+    pid_t r=waitpid(pid,NULL,WNOHANG);
+    return r>0 || (r<0 && errno==ECHILD);
 }
-void hf_revoke(void) {
-    reap();
-    for (int i=0;i<5;i++) if (jobs[i]) kill(jobs[i],SIGKILL);
-}
-int hf_job(int listener,int health,int tailnet,int mode) {
-    reap();
-    // A client may receive the reply just before its worker exits.
-    if (mode!=2) {
-        for (int n=0;jobs[0] && n<30;n++) { usleep(1000); reap(); }
-        if (jobs[0]) return -1;
-    }
-    if (!mode) return 0;
-    int i=mode==2 ? 1 : 0;
-    while (i<5 && jobs[i]) i++;
-    if (i==5) return -1;
+void hf_child_kill(int32_t pid) { if (pid>0) kill(pid,SIGKILL); }
+void hf_child_pause(uint32_t us) { usleep(us); }
+int32_t hf_child_start(int32_t listener,int32_t health,int32_t tailnet,uint64_t budget) {
     pid_t parent=getpid(), pid=fork();
     if (pid<0) return -1;
     if (!pid) {
@@ -54,10 +42,8 @@ int hf_job(int listener,int health,int tailnet,int mode) {
         if (health>=0) close(health);
         if (tailnet>=0) close(tailnet);
         if (prctl(PR_SET_PDEATHSIG,SIGKILL) || getppid()!=parent) _exit(1);
-        if (mode==2 && limit_reader()) _exit(1);
-        return 1;
+        if (budget!=0 && limit_reader(budget)) _exit(1);
     }
-    jobs[i]=pid;
-    return 2;
+    return pid;
 }
 void hf_finish(void) { _exit(0); }

@@ -48,14 +48,32 @@ async function workflow(browser, origin, token, root, width) {
     await wait(next);
   }
   try {
+    if (!mobile) await page.route('**/client.wasm', route => route.fulfill({status:404}), {times:1});
+    const wasm = () => page.waitForResponse(r => r.url() === origin + '/client.wasm');
+    let module = wasm();
     await page.goto(origin);
+    if (!mobile) {
+      assert.equal((await module).status(), 404);
+      await wait('#state:has-text("File browser unavailable. Refresh to retry.")');
+      assert.equal(await page.locator('tbody tr').count(), 0, 'no JS fallback listing');
+      assert(!calls.some(([,route])=>route.startsWith('/api/')), 'no auth or data request without the client');
+      module = wasm();
+      await click('#refresh');
+    }
+    const compiled = await module;
+    assert.equal(compiled.status(), 200);
+    assert.equal(compiled.headers()['content-type'], 'application/wasm');
+    assert.deepEqual(await compiled.body(), fs.readFileSync(join(cwd, 'web', 'client.wasm')),
+      'browser must receive the WASM from this package');
     await wait('#login');
+    assert.equal(await page.locator('#authError').textContent(),'');
+    assert(calls.some(([method,route,status])=>method==='GET' && route==='/api/volumes' && status===401));
     await click('#theme');
     assert.equal(await page.getAttribute('html','data-theme'), 'dark');
     await click('#theme');
     assert.equal(await page.getAttribute('html','data-theme'), 'light');
     await page.fill('#token', token);
-    await click('#login button');
+    await click('#login button[type="submit"]');
     await wait('#volumes a');
     const cookie = (await context.cookies(origin + '/api/volumes')).find(c => c.httpOnly && c.sameSite === 'Strict');
     assert(cookie, 'missing private session');
@@ -65,6 +83,15 @@ async function workflow(browser, origin, token, root, width) {
       await wait('#stats');
     }
     await wait(row('.library'));
+    assert(await page.locator(row('.library')).isVisible(), 'ordinary dotfiles are visible by default');
+    await click('#filterToggle');
+    await page.locator('#filterKind').selectOption('folder');
+    await wait(row('Documents'));
+    assert.equal(await page.locator('tbody a.name:not(.folder)').count(), 0);
+    assert.match(await page.locator('#refineSummary').textContent(), / of \d+ returned$/);
+    await click('#resetFilters');
+    await wait(row('.library'));
+    await click('#filterToggle');
     assert.equal(await page.locator('tbody img').count(), 0);
     await shot('browse');
     await click(row('Documents') + ' a.name');
@@ -336,8 +363,18 @@ async function regressions(browser, origin, token, root, pid) {
       fs.mkdirSync(join(src,name)); fs.writeFileSync(join(src,name,'marker'),name);
     }
     await page.goto(origin);
-    await page.fill('#token',token); await page.click('#login button');
+    await page.fill('#token',token); await page.click('#login button[type="submit"]');
     await row('Regression').locator('a.name').click(); await row('a').waitFor();
+    const query=page.locator('#query');
+    await query.fill('変換');
+    await query.dispatchEvent('compositionstart');
+    await query.press('Escape');
+    await page.locator('#search').evaluate(form=>form.requestSubmit());
+    assert.equal(await query.inputValue(),'変換');
+    assert(!page.url().includes('&q='));
+    await query.dispatchEvent('compositionend');
+    await query.press('Escape');
+    assert.equal(await query.inputValue(),'');
     await select('a'); await page.click('#rename'); await field.fill('unsent draft');
     await page.goBack(); await row('Regression').waitFor();
     assert(!(await dialog.isVisible()));
@@ -346,9 +383,19 @@ async function regressions(browser, origin, token, root, pid) {
     assert.equal(await field.inputValue(),'unsent draft');
     await page.click('#cancel'); await page.click('#rename');
     assert.equal(await field.inputValue(),'a');
+    await field.dispatchEvent('compositionstart');
+    await field.fill('仮');
+    await field.press('Escape');
+    await dialog.evaluate(form=>form.requestSubmit());
+    assert(await dialog.isVisible());
+    assert.equal(await field.inputValue(),'仮');
+    assert.equal(writes.length,0);
+    await field.dispatchEvent('compositionend');
     await page.keyboard.press('Escape');
     assert.equal(writes.length,0);
-    await select('b');
+    await page.click('#invert');
+    assert.deepEqual(await page.locator('tr.selected bdi').allTextContents(),['b']);
+    await select('a');
     for(const stop of ['button','Escape']) {
       const folder=stop==='button'?'click':'escape', path=destination+'/'+folder;
       const disk=join(root,path);
@@ -397,17 +444,120 @@ async function regressions(browser, origin, token, root, pid) {
     const cap=join(root,'eMMC-Storage','Cap'); fs.mkdirSync(cap);
     for(let i=0;i<1001;i++) fs.writeFileSync(join(cap,`match-${i}`),'');
     await page.click('#volumes a:has-text("eMMC-Storage")');
+    // Check the live DOM rather than repeatedly serializing its forced AX tree.
+    const capped=()=>page.waitForFunction(()=>{
+      const stats=document.getElementById('stats');
+      return !stats.hidden && stats.getClientRects().length && stats.textContent.includes('Showing up to 1,000 items. Sorting applies only');
+    },null,{timeout:6000});
     await row('Cap').locator('a.name').click();
+    // Ensure this is the capped folder's search, not input left pending
+    // across the folder's initial full-list render.
+    await capped();
     await page.fill('#query','match'); await page.click('#search button');
-    const capMessage=page.locator('#stats').getByText(/Showing up to 1,000 items. Sorting applies only/);
-    await capMessage.waitFor();
+    await page.locator('#matches:text-is("Results for “match”")').waitFor();
+    await capped();
     assert.equal(await page.locator('tbody tr').count(),1000);
     assert(!(await page.locator('#stats').textContent()).includes('skipped'));
     const paths=await page.locator('tbody tr').evaluateAll(nodes=>nodes.map(node=>node.dataset.path));
-    await page.click('[data-sort=name]'); await capMessage.waitFor();
+    await page.evaluate(()=>{ window.cappedRows=new Map([...document.querySelectorAll('tbody tr')]
+      .map(row=>[row.dataset.path,row])); });
+    // Test DOM row reuse, not pointer hit testing while Chromium refreshes
+    // the forced accessibility tree for a thousand rows.
+    await page.locator('[data-sort=name]').evaluate(button=>button.click());
+    await capped();
+    assert.equal(await page.locator('th:has([data-sort=name])').getAttribute('aria-sort'),'descending');
+    assert(await page.locator('tbody tr').evaluateAll(rows=>rows.every(row=>window.cappedRows.get(row.dataset.path)===row)));
     assert.deepEqual((await page.locator('tbody tr').evaluateAll(nodes=>nodes.map(node=>node.dataset.path))).sort(), paths.sort());
+    await page.locator('#all').press('Space',{timeout:30000});
+    assert.equal(await page.locator('tbody input:checked').count(),1000);
+    assert.equal(await page.locator('#count').textContent(),'1000 selected');
+    await page.locator('#invert').press('Space',{timeout:30000});
+    assert.equal(await page.locator('tbody input:checked').count(),0);
+    assert(await page.locator('#all').evaluate(box=>box===document.activeElement && !box.checked && !box.indeterminate));
     assert.deepEqual(errors,[]);
     console.log('Findings: rename draft, both staging cancels, partial move reconciliation, and sorted subset passed');
+  } finally { await context.close(); }
+}
+
+async function sessionAndLostWrites(browser, origin, token, root) {
+  const context=await browser.newContext({locale:'en-US'});
+  const page=await context.newPage();
+  page.setDefaultTimeout(6000);
+  const errors=[], writes=[], reads=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  page.on('request',req=>{
+    const url=new URL(req.url());
+    if(req.method()==='POST' && ['/api/mkdir','/api/copy'].includes(url.pathname)) writes.push(req.postDataJSON());
+    if(url.pathname==='/api/list') reads.push(url.searchParams.get('path'));
+  });
+  const row=name=>page.locator(`tbody tr:has(bdi:text-is("${name}"))`);
+  const submit=()=>page.locator('#edit').evaluate(form=>{form.requestSubmit();form.requestSubmit();});
+  const relog=async()=>{
+    await page.fill('#token',token); await page.click('#login button[type="submit"]');
+    await row('Documents').waitFor();
+  };
+  try {
+    await page.goto(origin);
+    await page.fill('#token','incorrect fixture token');
+    await page.click('#login button[type="submit"]');
+    await page.locator('#authError').getByText('Invalid token',{exact:true}).waitFor();
+    assert(await page.locator('#token').evaluate(input=>input===document.activeElement && input.value===''));
+    await relog();
+    for(const fault of ['disconnect','gateway']) {
+      const mkdir=fault==='disconnect', routeName=mkdir?'mkdir':'copy';
+      const name=mkdir?'Lost folder':'Documents', dest='SSD-Storage';
+      const at=reads.length,before=writes.length;
+      let nativeStatus;
+      await page.route(`**/api/${routeName}`,async route=>{
+        const native=await route.fetch({maxRetries:0,maxRedirects:0});
+        nativeStatus=native.status();
+        if(mkdir) await route.abort('failed');
+        else await route.fulfill({status:504,contentType:'text/plain',body:'Gateway Timeout'});
+      },{times:1});
+      if(mkdir) await page.click('#mkdir');
+      else {
+        await row('Documents').locator('label').click();
+        await row('Music').locator('label').click();
+        await page.click('#copy');
+      }
+      await page.fill('#field input',mkdir?name:dest);
+      await submit();
+      await page.waitForFunction(failedName=>{
+        const notice=document.getElementById('notice');
+        return !notice.hidden && notice.textContent.includes(`Stopped at ${failedName}:`) &&
+          notice.textContent.includes('The last transfer may have changed files');
+      },name,{timeout:6000});
+      await row(name).waitFor();
+      assert.equal(nativeStatus,200);
+      assert.equal(writes.length,before+1,'never dispatch a second write after an uncertain response');
+      assert(reads.slice(at).includes('HDD-Storage'));
+      if(mkdir) assert(fs.statSync(join(root,'HDD-Storage',name)).isDirectory());
+      else {
+        assert(reads.slice(at).includes(dest));
+        assert(fs.statSync(join(root,dest,name)).isDirectory());
+        assert(!fs.existsSync(join(root,dest,'Music')));
+      }
+    }
+    await row('Documents').locator('label').click();
+    await page.click('#rename'); await page.fill('#field input','private draft');
+    // Outside the tab, revoke its actual server cookie. No stale draft may
+    // survive the next authoritative request and the subsequent reauth.
+    const cookie=(await context.cookies(origin+'/api/volumes')).find(c=>c.name==='hemofiles');
+    const headers={Cookie:`${cookie.name}=${cookie.value}`,Origin:origin,'X-Hemofiles':'1'};
+    assert.equal((await fetch(origin+'/api/logout',{method:'POST',headers,body:'{}'})).status,200);
+    assert.equal((await fetch(origin+'/api/volumes',{headers})).status,401);
+    await page.evaluate(()=>document.getElementById('refresh').click());
+    await page.locator('#authError').getByText('Your session expired. Sign in again.').waitFor();
+    assert(await page.locator('#workspace').isHidden());
+    assert(await page.locator('#edit').isHidden());
+    assert.equal(await page.locator('tbody tr').count(),0);
+    await relog();
+    await row('Documents').locator('label').click(); await page.click('#rename');
+    assert.equal(await page.locator('#field input').inputValue(),'Documents');
+    await page.click('#cancel');
+    assert.equal(writes.length,2);
+    assert.deepEqual(errors,[]);
+    console.log('Session/edit: revoked cookie rejected, clean reauth, lost mkdir and 504 batch each dispatched once');
   } finally { await context.close(); }
 }
 
@@ -453,6 +603,7 @@ async function main() {
       for (const theme of ['dark','light']) await responsive(browser, origin, token, disk, theme);
       for (const width of [1366, 390]) await workflow(browser, origin, token, root, width);
     }
+    await sessionAndLostWrites(browser, origin, token, root);
     await regressions(browser, origin, token, root, child.pid);
   } finally {
     if (socket.listening) socket.close();
