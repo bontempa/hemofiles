@@ -49,6 +49,7 @@ export const files = {
   headingTargets: value => callClient(11,value),
   excerptPlan: value => callClient(12,value),
   sourceClasses: value => callClient(13,value),
+  quantities: value => callClient(14,value),
   session: value => callClient(20,value),
   places: value => callClient(21,value),
   listStatus: value => callClient(22,value),

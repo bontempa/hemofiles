@@ -103,6 +103,7 @@ jobs:
             node tests/browser.cjs
             node tests/refinement.cjs
             node tests/selection.cjs
+            node tests/client_closure.cjs
             node tests/sizes.cjs
             args=(--browser)
           fi

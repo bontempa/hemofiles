@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import json
 import os
+import select
 import socket
 import time
 import unittest
@@ -35,16 +36,19 @@ class Transfers(harness.Hemofiles):
         self.assertFalse(self.pending())
 
     def has_descriptor(self, matches):
+        return self.descriptor_holder(matches) is not None
+
+    def descriptor_holder(self, matches, *, children_only=False):
         pid = self.proc.pid
-        jobs = Path(f'/proc/{pid}/task/{pid}/children').read_text().split()
-        for job in [pid, *jobs]:
+        jobs = [int(job) for job in Path(f'/proc/{pid}/task/{pid}/children').read_text().split()]
+        for job in jobs if children_only else [pid, *jobs]:
             deadline = time.monotonic() + .25
             while True:
                 try:
                     for fd in Path(f'/proc/{job}/fd').iterdir():
                         try:
                             if matches(fd):
-                                return True
+                                return job
                         except FileNotFoundError:
                             continue
                     break
@@ -65,7 +69,7 @@ class Transfers(harness.Hemofiles):
                         raise
                     time.sleep(.005)
 
-        return False
+        return None
 
     def pending(self):
         return self.has_descriptor(lambda fd: str(fd.readlink()).endswith(' (deleted)') and fd.stat().st_size)
@@ -197,12 +201,25 @@ class Transfers(harness.Hemofiles):
         dest = f'{harness.SSD}/independent-writer'
         self.call('upload', path=dest, post=b'written despite full reader pool')
         self.assertEqual((self.root / dest).read_bytes(), b'written despite full reader pool')
-        readers[0].close()
-        deadline = time.monotonic() + 3
-        while self.serving(paths[0]):
-            self.assertLess(time.monotonic(), deadline, 'closed reader retained its slot')
-            time.sleep(.005)
+        worker = self.descriptor_holder(lambda fd: fd.readlink() == self.root / paths[0],
+                                        children_only=True)
+        self.assertIsNotNone(worker, 'no worker holds the first download')
+        worker_fd = os.pidfd_open(worker)
+        try:
+            readers[0].close()
+            deadline = time.monotonic() + 3
+            while self.serving(paths[0]):
+                self.assertLess(time.monotonic(), deadline, 'closed reader retained its file')
+                time.sleep(.005)
+            # The slot is released by reaping the worker, not by its file close.
+            remaining = deadline - time.monotonic()
+            self.assertGreater(remaining, 0, 'closed reader retained its slot')
+            exited, _, _ = select.select([worker_fd], [], [], remaining)
+            self.assertTrue(exited, 'closed reader worker did not exit')
+        finally:
+            os.close(worker_fd)
         readers.append(self.download(paths[4]))
+        self.assertEqual(readers[-1].read(4096), bytes(4096))
         self.call('logout', post={})
         self.call('download', path=paths[4], reject=True, status=401)
         deadline = time.monotonic() + 3

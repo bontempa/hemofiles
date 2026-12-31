@@ -47,6 +47,7 @@ priv fn navigate(input: Navigation) -> BrowseIntent {
 
 @derive(std.Json)
 priv struct CountPoll {
+    event: str = ""
     pending: bool
     current: bool
     hidden: bool = false
@@ -55,12 +56,21 @@ priv struct CountPoll {
     same_rows: bool = false
 }
 @derive(std.Json)
-priv struct PollIntent { stop: bool, delay: u64, fetch: bool, exhausted: bool, redraw: bool }
+priv struct PollIntent {
+    stop: bool, delay: u64, fetch: bool, exhausted: bool, redraw: bool
+    failures: u64, accept: bool
+}
 priv fn poll(input: CountPoll) -> PollIntent {
-    let exhausted = input.failed >= 5
+    let failures = match input.event {
+        "reply" => 0u64,
+        "failure" => std.num.min(input.failed,5u64)+1,
+        _ => input.failed
+    }
+    let exhausted = failures >= 5
     let stop = !input.pending || !input.current || exhausted
     PollIntent { stop, delay: if input.hidden { 2000u64 } else { 150u64 }, fetch: !stop && !input.paused,
-        exhausted: input.current && exhausted, redraw: !input.pending || !input.same_rows }
+        exhausted: input.current && exhausted, redraw: !input.pending || !input.same_rows,
+        failures, accept: input.event == "reply" && input.current && !input.paused }
 }
 
 @derive(std.Json)
@@ -98,4 +108,16 @@ test "preview retries are bounded and do not retry an expired session" {
     assert viewer_response(preview).delay == 450
     preview.retry = 3
     assert viewer_response(preview).delay == 0
+}
+
+test "poll observations reset failures but never accept a stale or paused reply" {
+    let input = CountPoll { event: "reply", pending: true, failed: 4, current: false }
+    let stale = poll(input)
+    assert stale.stop && !stale.accept && stale.failures == 0
+    input.current = true; input.paused = true
+    assert !poll(input).accept && !poll(input).fetch
+    input.paused = false
+    assert poll(input).accept
+    input.event = "failure"
+    assert poll(input).exhausted && poll(input).stop
 }

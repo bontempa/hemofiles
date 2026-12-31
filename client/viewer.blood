@@ -21,6 +21,9 @@ priv struct ViewerInput {
     modifier: bool = false
     in_filter: bool = false
     directories: Vec<bool> = []
+    mime: str = ""
+    length: u64 = 0
+    string: bool = false
 }
 
 @derive(std.Json)
@@ -37,6 +40,7 @@ priv struct ViewerPlan {
     filter: str = ""
     members: Vec<str> = []
     focus_filter: bool = false
+    allowed: bool = false
 }
 
 priv fn viewer_plan(input: ViewerInput) -> ViewerPlan {
@@ -60,6 +64,14 @@ priv fn viewer_plan(input: ViewerInput) -> ViewerPlan {
     }
     if input.event == "key" {
         return ViewerPlan { focus_filter: !input.composing && ((input.key == "/" && !input.in_filter) || (input.modifier && input.key == "k")) }
+    }
+    if input.event == "image_blob" {
+        let allowed = input.mime == "image/png" && input.length <= 16*1024*1024
+        return ViewerPlan { allowed, status: if allowed { "" } else { "Cannot display image." } }
+    }
+    if input.event == "markdown_input" {
+        let allowed = input.string && input.length <= 8*1024*1024
+        return ViewerPlan { allowed, status: if allowed { "" } else { "Markdown preview is too large." } }
     }
     if input.event == "image" {
         return ViewerPlan { status: "${input.width} × ${input.height} pixels" }
@@ -99,14 +111,15 @@ priv fn viewer_plan(input: ViewerInput) -> ViewerPlan {
 }
 
 @derive(std.Json)
-priv struct MarkupInput { tag: str, href: str = "", depth: u64 }
+priv struct MarkupInput { tag: str, href: str = "", depth: u64, text_node: bool = false }
 
 @derive(std.Json)
-priv struct MarkupNode { tag: str = "", link: str = "", leaf: bool = false, heading: bool = false }
+priv struct MarkupNode { tag: str = "", link: str = "", leaf: bool = false, heading: bool = false, text_node: bool = false }
 
 // Only node names and link intents cross this boundary. The browser also
 // verifies the actual DOM tag, namespace, depth and URL before reconstruction.
 priv fn markup_node(input: MarkupInput) -> MarkupNode {
+    if input.text_node { return MarkupNode { text_node: true } }
     let leaf = input.depth >= 64
     match input.tag {
         "a" => {
@@ -217,4 +230,19 @@ test "markdown allowlist and heading collisions do not enable unsafe links" {
 test "excerpt offsets count Unicode code points, not UTF16 or UTF8 units" {
     let result = excerpt_plan(ExcerptInput { matches: [Hit { line: 42, text: "a🔎é界", start: 1, end: 4 }], more: true })
     assert result.lines[0] == ["42","a","🔎é","界"] && result.more != ""
+}
+
+test "preview admission distinguishes renderer and MIME bounds" {
+    let image = ViewerInput { event: "image_blob", mime: "image/png", length: 16*1024*1024 }
+    assert viewer_plan(image).allowed
+    image.length += 1
+    assert !viewer_plan(image).allowed
+    image.length = 1; image.mime = "image/svg+xml"
+    assert !viewer_plan(image).allowed
+    let input = ViewerInput { event: "markdown_input", string: true, length: 8*1024*1024 }
+    assert viewer_plan(input).allowed
+    input.length += 1
+    assert !viewer_plan(input).allowed
+    input.length = 0; input.string = false
+    assert !viewer_plan(input).allowed
 }

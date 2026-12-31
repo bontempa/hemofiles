@@ -37,29 +37,23 @@ for(const input of [$('#query'),field]) {
 const composing=event=>event.isComposing || event.keyCode===229 || composition.has(event.target);
 const url = p => '#'+new URLSearchParams({path:p});
 const fragment = intent => '#'+new URLSearchParams(intent.fragment);
-function size(n) {
-  if (!Number.isFinite(n) || n<0) return '—';
-  let unit=0;
-  while (n>=1024 && unit<5) { n/=1024; unit++; }
-  return numbers.format(n)+'\u00a0'+['B','KiB','MiB','GiB','TiB','PiB'][unit];
-}
 const quantity = view => view.unit ? view.prefix+numbers.format(view.number)+'\u00a0'+view.unit+view.suffix : view.text;
-function projectListing(order) {
+const byteAmounts = sizes => client.quantities(sizes.map(n=>Number.isFinite(n) ? n : null));
+function projectListing(order,displayed_paths) {
   const [kind,days,band]=filters.map(control=>control.value);
   const day=new Date(), year=day.getFullYear(), month=day.getMonth(), date=day.getDate();
-  const ranks=[];
-  // Intl.Collator has no key API; assign equal weights to equivalent names.
-  if(order==='name') {
-    const names=entries.map((e,i)=>i).sort((a,b)=>collator.compare(entries[a].name,entries[b].name));
-    names.forEach((i,at)=>{
-      const previous=names[at-1];
-      ranks[i]=at && !collator.compare(entries[i].name,entries[previous].name) ? ranks[previous] : at;
-    });
-  }
+  // Intl.Collator has no key API. Return its stable order and equivalence
+  // observations; Blood assigns weights and applies the actual row ordering.
+  const compare=(a,b)=>collator.compare(entries[a].name,entries[b].name);
+  const collation=order==='name' ? entries.map((_,i)=>i).sort(compare)
+    .map((index,i,sorted)=>({index,equivalent:i>0 && compare(index,sorted[i-1])===0})) : [];
+  // Marshal paths as snapshot slots; len is the sentinel for a missing row.
+  const indices=selected.size || displayed_paths ? new Map(entries.map((entry,i)=>[entry.path,i])) : null;
+  const slot=path=>indices.get(path) ?? entries.length;
   return client.listing({
-    rows:entries.map(({name,dir,writable,partial,modified,size,path},i)=>({
-      name,path,dir,writable,partial,modified:modified??null,size:size??null,rank:ranks[i]??0,selected:selected.has(path)
-    })), kind,days,band,
+    rows:entries.map(({name,dir,writable,partial,modified,size,path})=>({
+      name,path,dir,writable,partial,modified:modified??null,size:size??null
+    })), collation,displayed_rows:displayed_paths?.map(slot),selected_rows:[...selected].map(slot),kind,days,band,
     from:days ? new Date(year,month,date-Number(days)+1).getTime()/1000 : 0,
     until:new Date(year,month,date+1).getTime()/1000,
     sort:order,reverse,...listStatus,query:!!query,inside
@@ -256,25 +250,33 @@ function accept(data) {
 // The server counts in short slices so it stays responsive. Ask until it is done.
 async function follow(id) {
   let failures=0;
-  const poll = same_rows => client.poll({pending:listStatus.pending,current:id===request,hidden:document.hidden,paused:busy || dialog.open,failed:failures,same_rows});
-  for(let tick=poll(false);!tick.stop;tick=poll(false)) {
+  const poll = (event,same_rows=false) => client.poll({event,pending:listStatus.pending,current:id===request,
+    hidden:document.hidden,paused:busy || dialog.open,failed:failures,same_rows});
+  for(let tick=poll('wait');!tick.stop;tick=poll('wait')) {
     await new Promise(done=>setTimeout(done,tick.delay));
-    if(!poll(false).fetch) continue;
+    if(!poll('wake').fetch) continue;
     let data;
-    try { data=await fetchEntries(); failures=0; }
-    catch { failures++; if(poll(false).exhausted) { listStatus=client.listStatus({omitted:listStatus.omitted,limited:listStatus.limited,skipped:listStatus.skipped,inside,truncated:true}); render(true); } continue; }
-    if(id!==request) return;
-    if(busy || dialog.open) continue;
+    try { data=await fetchEntries(); }
+    catch {
+      const tick=poll('failure'); failures=tick.failures;
+      if(tick.exhausted) {
+        listStatus=client.listStatus({omitted:listStatus.omitted,limited:listStatus.limited,skipped:listStatus.skipped,inside,truncated:true});
+        render(true);
+      }
+      continue;
+    }
+    const reply=poll('reply'); failures=reply.failures;
+    if(reply.stop) return;
+    if(!reply.accept) continue;
     accept(data);
-    const model=projectListing('');
-    const rows=[...document.querySelectorAll('tbody tr')], next=model.visible.map(i=>entries[i]);
-    const byPath=new Map(next.map((e,i)=>[e.path,model.rows[i].amount]));
-    // Rows stay in place while counting, unless something appeared or vanished.
-    const sameRows=rows.length===next.length && rows.every(r=>byPath.has(r.dataset.path));
-    if(poll(sameRows).redraw) {
+    const rows=[...$('tbody').rows];
+    const model=projectListing('',rows.map(row=>row.dataset.path));
+    if(poll('render',model.same_rows).redraw) {
       render(true);
     } else {
-      visibleEntries=next;
+      visibleEntries=model.visible.map(i=>entries[i]);
+      storeSelection({paths:model.selection.map(i=>entries[i].path)});
+      const byPath=new Map(visibleEntries.map((entry,i)=>[entry.path,model.rows[i].amount]));
       for(const r of rows) {
         const amount=byPath.get(r.dataset.path);
         r.cells[4].textContent=quantity(amount); r.cells[4].title=amount.title;
@@ -331,7 +333,7 @@ async function load(message='', folders=[]) {
     transitionSession('failed',{reason:error.message});
   }
 }
-const selection = (event,rows=visibleEntries,target='',checked=false) => client.selection({event,target,checked,selected:[...selected],rows:rows.map(({path,dir,writable})=>({path,dir,writable}))});
+const selection = (event,rows=visibleEntries,target='',checked=false) => client.selection({event,target,checked,selected:[...selected],rows:rows.map(({path,dir,writable,name})=>({path,dir,writable,name:event==='targets' ? name : undefined}))});
 function storeSelection(view) {
   selected.clear(); for(const path of view.paths) selected.add(path);
 }
@@ -395,6 +397,9 @@ function retryWait(ms,signal) {
 }
 function imageData(blob,signal) {
   signal.throwIfAborted();
+  const plan=client.viewerPlan({event:'image_blob',mime:blob.type,length:blob.size});
+  if(!plan.allowed) throw Error(plan.status);
+  // The FileReader boundary independently enforces MIME and allocation limits.
   if(blob.type!=='image/png' || blob.size>16*1024*1024) throw Error('Cannot display image.');
   // CSP permits data: images, not blob: images. Abort the read with the viewer.
   return new Promise((resolve,reject)=>{
@@ -434,29 +439,35 @@ function headingFacts(node) {
   return {lower,categories};
 }
 function markdown(html) {
-  if(typeof html!=='string' || html.length>8*1024*1024) throw Error('Markdown preview is too large.');
+  const string=typeof html==='string', length=string ? html.length : 0;
+  const preflight=client.viewerPlan({event:'markdown_input',string,length});
+  if(!preflight.allowed) throw Error(preflight.status);
+  if(!string || length>8*1024*1024) throw Error('Markdown preview is too large.');
   // Template contents are inert, including resource loads on discarded nodes.
   const parsed=document.createElement('template');
   parsed.innerHTML=html;
-  const article=el('article'), sources=[], headings=[], jumps=[];
-  function collect(source,parent,depth) {
-    for(const node of source.childNodes) {
-      if(node.nodeType!==Node.TEXT_NODE && (node.namespaceURI!=='http://www.w3.org/1999/xhtml' || !markdownTags.has(node.localName))) continue;
-      if(sources.length>=100000) throw Error('Markdown preview is too complex.');
-      const index=sources.length, tag=node.localName||'';
-      sources.push({node,parent,tag,depth,href:tag==='a' ? node.getAttribute('href')||'' : '',dest:null});
-      if(tag && depth<64) collect(node,index,depth+1);
+  const article=el('article'), headingNodes=new WeakSet(), jumps=[];
+  // Walk inert child lists in batches. Only the approved, reconstructed
+  // element can schedule another batch; the renderer still bounds the walk.
+  const walks=[{nodes:parsed.content.childNodes,parent:article,depth:0,next:0}];
+  let cursor=0, count=0;
+  while(cursor<walks.length) {
+    const batch=[];
+    while(cursor<walks.length && batch.length<512) {
+      const walk=walks[cursor];
+      if(walk.next===walk.nodes.length) { walks[cursor++]=null; continue; }
+      const node=walk.nodes[walk.next++];
+      const text_node=node.nodeType===Node.TEXT_NODE;
+      if(!text_node && (node.namespaceURI!=='http://www.w3.org/1999/xhtml' || !markdownTags.has(node.localName))) continue;
+      if(++count>100000) throw Error('Markdown preview is too complex.');
+      const tag=node.localName||'', href=tag==='a' ? node.getAttribute('href')||'' : '';
+      batch.push({node,parent:walk.parent,depth:walk.depth,tag,href,text_node});
     }
-  }
-  collect(parsed.content,-1,0);
-  for(let start=0;start<sources.length;start+=512) {
-    const batch=sources.slice(start,start+512);
-    const plans=client.markupNodes(batch.map(({tag,href,depth})=>({tag,href,depth})));
-    for(const [i,source] of batch.entries()) {
-      const {node,tag,href,depth}=source, plan=plans[i];
-      const parent=source.parent===-1 ? article : sources[source.parent].dest;
-      if(!parent) continue;
-      if(!tag) { parent.append(document.createTextNode(node.textContent)); continue; }
+    if(!batch.length) continue;
+    const plans=client.markupNodes(batch.map(({tag,href,depth,text_node})=>({tag,href,depth,text_node})));
+    for(const [i,{node,parent,tag,href,depth}] of batch.entries()) {
+      const plan=plans[i];
+      if(plan.text_node && node.nodeType===Node.TEXT_NODE) { parent.append(document.createTextNode(node.textContent)); continue; }
       if(plan.tag!==tag || !markdownTags.has(tag) || node.namespaceURI!=='http://www.w3.org/1999/xhtml') continue;
       const local=tag==='a' && plan.link==='local' && href.startsWith('#');
       const child=el(local ? 'button' : tag);
@@ -468,13 +479,15 @@ function markdown(html) {
       } else if(tag==='a' && plan.link==='external' && /^(https?:\/\/|mailto:)/i.test(href)) {
         child.href=href; child.rel='noopener noreferrer'; child.target='_blank';
       }
-      if(plan.heading && headingTag.test(tag)) { child.tabIndex=-1; headings.push(child); }
+      if(plan.heading && headingTag.test(tag)) { child.tabIndex=-1; headingNodes.add(child); }
       if(plan.leaf || depth>=64) child.textContent=node.textContent;
-      else source.dest=child;
+      else if(node.hasChildNodes()) walks.push({nodes:node.childNodes,parent:child,depth:depth+1,next:0});
       parent.append(child);
     }
   }
   if(jumps.length) {
+    // Collision suffixes follow document order, not batch/parse order.
+    const headings=[...article.querySelectorAll('h1,h2,h3,h4,h5,h6')].filter(node=>headingNodes.has(node));
     const targets=client.headingTargets({headings:headings.map(headingFacts),fragments:jumps.map(v=>v.fragment)});
     for(const [i,{child,decodable}] of jumps.entries()) {
       const heading=decodable ? headings[targets[i]-1] : undefined;
@@ -489,7 +502,7 @@ function markdown(html) {
 function showResult(route,result,file,request) {
   const plan=client.viewerPlan({event:'result',route,kind:result.kind,count:result.entries?.length ?? result.rows?.length ?? result.lines?.length,
     truncated:result.truncated,same:result.same,language:result.language,pages:result.pages,
-    directories:result.entries?.map(entry=>entry.dir),size_label:route==='checksum' ? size(result.size) : ''});
+    directories:result.entries?.map(entry=>entry.dir),size_label:route==='checksum' ? quantity(byteAmounts([result.size])[0]) : ''});
   viewStatus.textContent=plan.status;
   switch(plan.mode) {
     case 'image': {
@@ -526,9 +539,10 @@ function showResult(route,result,file,request) {
       break;
     }
     case 'archive': {
+      const amounts=byteAmounts(result.entries.map(entry=>entry.dir ? null : entry.size));
       for(const [i,entry] of result.entries.entries()) {
         const line=el('div'); line.dataset.hcName=entry.path;
-        line.append(el('bdi',entry.path),el('span',plan.members[i]||size(entry.size)));
+        line.append(el('bdi',entry.path),el('span',plan.members[i]||quantity(amounts[i])));
         viewBody.append(line);
       }
       if(plan.filter) {
@@ -643,8 +657,7 @@ function render(restoreFocus=false,reorderOnly=false) {
   const model=projectListing(ranked?'':sort), snapshot=entries;
   entries=model.order.map(i=>snapshot[i]);
   visibleEntries=model.visible.map(i=>snapshot[i]);
-  const kept=new Set(model.kept.map(i=>snapshot[i].path));
-  for(const p of selected) if(!kept.has(p)) selected.delete(p);
+  storeSelection({paths:model.selection.map(i=>snapshot[i].path)});
   const body=$('tbody');
   // A sort normally changes only order, not the row snapshot. Keep the live
   // controls and their accessibility nodes rather than rebuilding the table.
@@ -750,8 +763,8 @@ document.addEventListener('keydown',event=>{
 
 function promptAction(op,files=[]) {
   if($('#workspace').hidden) return; // A file picker can return after session teardown.
-  const targets=op==='upload' ? files : visibleEntries.filter(e=>selected.has(e.path));
-  editEvent('open',{action:{op,folder:path,items:targets.map(({name,path})=>({name,path}))}},files);
+  const items=op==='upload' ? files.map(({name})=>({name})) : selection('targets').items;
+  editEvent('open',{action:{op,folder:path,items}},files);
 }
 const button=$('#accept'), cancel=$('#cancel'), progress=$('progress[aria-label="Operation progress"]');
 let actionLabel='';

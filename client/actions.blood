@@ -28,6 +28,7 @@ priv fn text(path: str) -> bool {
 @derive(std.Json)
 priv struct ListedPath {
     path: str
+    name: str = ""
     dir: bool = false
     writable: bool = false
 }
@@ -54,6 +55,7 @@ priv struct SelectionView {
     empty: bool = false
     label: str = ""
     focus_all: bool = false
+    items: Vec<ActionItem> = []
 }
 
 priv fn selection(input: Selection) -> SelectionView {
@@ -74,6 +76,7 @@ priv fn selection(input: Selection) -> SelectionView {
     let folder = false
     for row in input.rows {
         if paths.contains(row.path) {
+            if input.event == "targets" { view.items.push(ActionItem { name: row.name.clone(), path: row.path.clone() }) }
             if row.dir { folder = true }
             if !row.writable { view.locked = true }
         }

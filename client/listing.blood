@@ -16,6 +16,9 @@ priv struct Row {
 @derive(std.Json)
 priv struct Listing {
     rows: Vec<Row>
+    collation: Vec<CollationRank> = []
+    selected_rows: Vec<u64> = []
+    displayed_rows: Option<Vec<u64>> = .None
     kind: str = ""
     days: str = ""
     band: str = ""
@@ -33,11 +36,16 @@ priv struct Listing {
 }
 
 @derive(std.Json)
+priv struct CollationRank { index: u64, equivalent: bool }
+
+@derive(std.Json)
 priv struct Projection {
     order: Vec<u64> = []
     visible: Vec<u64> = []
     kinds: Vec<str> = []
     kept: Vec<u64> = []
+    selection: Vec<u64> = []
+    same_rows: bool = false
     active: u64 = 0
     empty: bool = false
     state: str = ""
@@ -92,9 +100,13 @@ priv fn matches(row: Row, category: str, input: Listing) -> bool {
 
 // Only browser collation weights are supplied by the host, using its current
 // locale. Directory precedence, missing values, direction and ties belong here.
-priv fn before(a: Row, b: Row, sort: str, reverse: bool) -> bool {
+priv fn before(input: Listing, left: u64, right: u64, ranks: Vec<u64>) -> bool {
+    let a = input.rows[left]
+    let b = input.rows[right]
+    let sort = input.sort
+    let reverse = input.reverse
     if a.dir != b.dir { return a.dir }
-    if sort == "name" { return if reverse { a.rank > b.rank } else { a.rank < b.rank } }
+    if sort == "name" { return if reverse { ranks[left] > ranks[right] } else { ranks[left] < ranks[right] } }
     let x = if sort == "size" { a.size } else { a.modified }
     let y = if sort == "size" { b.size } else { b.modified }
     match (x,y) {
@@ -110,7 +122,16 @@ priv fn ordered(input: Listing) -> Vec<u64> {
     for i in 0..n { order.push(i) }
     if input.sort != "name" && input.sort != "size" && input.sort != "modified" { return order }
     let dest: Vec<u64> = []
-    for _i in 0..n { dest.push(0u64) }
+    let ranks: Vec<u64> = []
+    for i in 0..n { dest.push(0u64); ranks.push(input.rows[i].rank) }
+    if input.sort == "name" && input.collation.len() == n {
+        let weight = 0u64
+        for i in 0..n {
+            let sample = input.collation[i]
+            if !sample.equivalent { weight = i }
+            if sample.index < n { ranks[sample.index] = weight }
+        }
+    }
     let width = 1u64
     while width < n {
         let begin = 0u64
@@ -120,7 +141,7 @@ priv fn ordered(input: Listing) -> Vec<u64> {
             let a = begin
             let b = mid
             for at in begin..end {
-                if b < end && (a == mid || before(input.rows[order[b]],input.rows[order[a]],input.sort,input.reverse)) {
+                if b < end && (a == mid || before(input,order[b],order[a],ranks)) {
                     dest[at] = order[b]; b += 1
                 } else { dest[at] = order[a]; a += 1 }
             }
@@ -134,6 +155,8 @@ priv fn ordered(input: Listing) -> Vec<u64> {
 
 priv fn project(input: Listing) -> Projection {
     let out = Projection { order: ordered(input) }
+    let visible_rows: Vec<bool> = []
+    for _i in 0..input.rows.len() { visible_rows.push(false) }
     for row in input.rows { out.kinds.push(kind(row)) }
     for i in out.order {
         if matches(input.rows[i],out.kinds[i],input) {
@@ -147,9 +170,16 @@ priv fn project(input: Listing) -> Projection {
             out.rows.push(RowView { amount: row_quantity(row,input.pending), parent: if input.query { split_parent(row.path) } else { "" },
                 read_only: if row.writable { "" } else { "Read-only" }, kind_label: label, action_label: "$action ${row.name}" })
             out.visible.push(i)
+            visible_rows[i] = true
             if input.rows[i].selected { out.kept.push(i) }
             if input.rows[i].dir { out.folders += 1 } else { out.files += 1 }
         }
+    }
+    // Prune in selection order, not row order (two-file Compare depends on it).
+    for index in input.selected_rows { if index < visible_rows.len() && visible_rows[index] { out.selection.push(index) } }
+    if input.displayed_rows is .Some(displayed) {
+        out.same_rows = displayed.len() == out.visible.len()
+        for index in displayed { if index >= visible_rows.len() || !visible_rows[index] { out.same_rows = false; break } }
     }
     if input.kind != "" { out.active += 1 }
     if input.days != "" { out.active += 1 }
@@ -225,6 +255,13 @@ pub fn call(op: u32, input: [u8], mut out: [u8]) -> u32 {
             for label in data { labels.push(source_class(label)) }
             std.json.encode(labels)
         },
+        14u32 => {
+            let data = std.json.decode_bytes<Vec<Option<f64>>>(input) ?? return 0u32
+            if data.len() > 256 { return 0u32 }
+            let amounts: Vec<Quantity> = []
+            for value in data { amounts.push(quantity(value)) }
+            std.json.encode(amounts)
+        },
         20u32 => std.json.encode(session(std.json.decode_bytes<SessionEvent>(input) ?? return 0u32)),
         21u32 => std.json.encode(places(std.json.decode_bytes<Places>(input) ?? return 0u32)),
         22u32 => std.json.encode(list_status(std.json.decode_bytes<ListReply>(input) ?? return 0u32)),
@@ -256,4 +293,13 @@ test "stable descending size still keeps directory first and unknown last" {
     assert sorted.order[0] == 2 && sorted.order[1] == 0 && sorted.order[2] == 3 && sorted.order[3] == 1
     let ranked = project(Listing { rows })
     for i in 0..4 { assert ranked.order[i] == i }
+}
+
+test "browser equivalence preserves ties and pruning preserves selection order" {
+    let rows: Vec<Row> = [Row { name: "A", path: "Example/A", dir: false }, Row { name: "a", path: "Example/a", dir: false }, Row { name: "x", path: "Example/x", dir: false }]
+    let collation: Vec<CollationRank> = [CollationRank { index: 0, equivalent: false }, CollationRank { index: 1, equivalent: true }, CollationRank { index: 2, equivalent: false }]
+    let displayed: Vec<u64> = [0u64,1u64,2u64]
+    let view = project(Listing { rows, collation, sort: "name", reverse: true, selected_rows: [1u64,3u64,0u64],
+        displayed_rows: .Some(displayed) })
+    assert view.order == [2u64,0u64,1u64] && view.selection == [1u64,0u64] && view.same_rows
 }
