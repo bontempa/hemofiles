@@ -52,7 +52,7 @@ priv struct Sockets { app: i32, health: i32 = -1, tailnet: i32 = -1 }
 priv fn authority(name: str, port: u16) -> str { if port == 80 { name.clone() } else { "$name:$port" } }
 
 priv fn serve(fd: std.os.Fd, listeners: Sockets, peer: u32, probe: bool, hosts: Vec<str>, store: Store, token: str, mut session: Session)
-    needs { Linux, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    needs { Linux, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     if Linux.timeout(fd.borrow().raw_fd()) != 0 { return }
     let buf = std.bytes.Bytes.new()
     let start = std.sys.Clock.now()
@@ -111,7 +111,7 @@ priv fn close_listeners(move sockets: Vec<std.os.Fd>) needs { std.sys.Net } {
 }
 
 priv fn run(root: str, file: str, port: u16, persist: bool, mounted: bool, net: Network) -> u8
-    needs { Linux, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    needs { Linux, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let lan = net.prefix != 0
     let lan_net = Lan {}
     if lan {
@@ -224,7 +224,7 @@ priv fn private_path(path: str, root: str) -> bool {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Linux } {
+    provide { std.sys.Host, Linux, std.os.Libc } {
         let given = std.os.args()
         if given.len() > 0 && given[0] == "--measure" { return measure(given) }
         // Same positions as the login profile, with an empty credential path.

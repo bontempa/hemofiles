@@ -303,6 +303,54 @@ class Transfers(harness.Hemofiles):
         _, data = self.call('download', path=path, headers={'Range': 'bytes=4096-8191'}, status=206)
         self.assertEqual(data, BLOCK[4096:8192])
 
+    def test_download_large_tag_integrity(self):
+        path = harness.HDD + '/large-tag'
+        fixture = self.root / path
+        self.addCleanup(fixture.unlink, missing_ok=True)
+        data = (bytes(range(256)) * ((2 * MIB + 12345) // 256 + 1))[:2 * MIB + 12345]
+        fixture.write_bytes(data)
+        tag = '"sha256-' + hashlib.sha256(data).hexdigest() + '"'
+        headers, body = self.call('download', path=path, status=200)
+        self.assertEqual(headers['ETag'], tag)
+        self.assertEqual(body, data)
+        # Strong If-Range resume over the mmap-hashed large representation.
+        headers, body = self.call('download', path=path, status=206,
+                                  headers={'Range': 'bytes=1048576-', 'If-Range': tag})
+        self.assertEqual(headers['ETag'], tag)
+        self.assertEqual(headers['Content-Range'],
+                         f'bytes 1048576-{len(data)-1}/{len(data)}')
+        self.assertEqual(body, data[1048576:])
+        # A different strong tag falls back to the complete representation.
+        wrong = '"sha256-' + '0' * 64 + '"'
+        headers, body = self.call('download', path=path, status=200,
+                                  headers={'Range': 'bytes=1048576-', 'If-Range': wrong})
+        self.assertEqual(headers['ETag'], tag)
+        self.assertNotIn('Content-Range', headers)
+        self.assertEqual(body, data)
+        # Same inode/size with mtime restored must still rehash the new bytes.
+        old = fixture.stat()
+        changed = data[::-1]
+        fixture.write_bytes(changed)
+        os.utime(fixture, ns=(old.st_atime_ns, old.st_mtime_ns))
+        headers, body = self.call('download', path=path, status=200)
+        new_tag = '"sha256-' + hashlib.sha256(changed).hexdigest() + '"'
+        self.assertNotEqual(headers['ETag'], tag)
+        self.assertEqual(headers['ETag'], new_tag)
+        self.assertEqual(body, changed)
+        headers, body = self.call('download', path=path, status=200,
+                                  headers={'Range': 'bytes=1048576-', 'If-Range': tag})
+        self.assertNotIn('Content-Range', headers)
+        self.assertEqual(headers['ETag'], new_tag)
+        self.assertEqual(body, changed)
+        # An active writer prevents a stable lease: exact bytes without a tag.
+        with fixture.open('r+b'):
+            headers, body = self.call('download', path=path, status=200,
+                                      headers={'Range': 'bytes=1048576-', 'If-Range': new_tag})
+            self.assertNotIn('ETag', headers)
+            self.assertNotIn('Content-Range', headers)
+            self.assertEqual(body, changed)
+        self.barrier()
+
     def test_limits(self):
         c = self.begin(harness.SSD + '/overflow', 2**64 - 1)
         with c.getresponse() as r:
@@ -412,6 +460,48 @@ class FastPaths(unittest.TestCase):
                 self.assertEqual((root / harness.SSD / 'short-copy').read_bytes(), payload)
                 self.assertEqual(source.read_bytes(), payload)
                 self.assertIn(marker, log.read_text().splitlines())
+
+    def test_download_mmap_hash_fallback(self):
+        payload = bytes(range(256)) * ((2 * MIB + 777) // 256 + 1)
+        payload = payload[:2 * MIB + 777]
+        tag = '"sha256-' + hashlib.sha256(payload).hexdigest() + '"'
+        path = harness.HDD + '/mmap-download'
+        with self.server(HF_FAULT_MMAP='unsupported') as (root, port, headers, log):
+            (root / path).write_bytes(payload)
+            cookie = {'Cookie': headers['Cookie']}
+            status, response, body = harness.request(
+                port, 'GET', '/api/download?path=' + path, headers=cookie)
+            self.assertEqual(status, 200)
+            self.assertEqual(response['ETag'], tag)
+            self.assertEqual(body, payload)
+            status, response, body = harness.request(
+                port, 'GET', '/api/download?path=' + path,
+                headers={**cookie, 'Range': 'bytes=1048576-', 'If-Range': tag})
+            self.assertEqual(status, 206)
+            self.assertEqual(response['ETag'], tag)
+            self.assertEqual(body, payload[1048576:])
+            self.assertIn('mmap-unsupported', log.read_text().splitlines())
+
+    def test_download_mmap_later_failure(self):
+        payload = bytes(range(256)) * ((5 * MIB + 12345) // 256 + 1)
+        payload = payload[:5 * MIB + 12345]
+        tag = '"sha256-' + hashlib.sha256(payload).hexdigest() + '"'
+        path = harness.HDD + '/mmap-later'
+        with self.server(HF_FAULT_MMAP='later', HF_FAULT_MMAP_OK='1') as (root, port, headers, log):
+            (root / path).write_bytes(payload)
+            cookie = {'Cookie': headers['Cookie']}
+            status, response, body = harness.request(
+                port, 'GET', '/api/download?path=' + path, headers=cookie)
+            self.assertEqual(status, 200)
+            self.assertEqual(response['ETag'], tag)
+            self.assertEqual(body, payload)
+            status, response, body = harness.request(
+                port, 'GET', '/api/download?path=' + path,
+                headers={**cookie, 'Range': 'bytes=1048576-', 'If-Range': tag})
+            self.assertEqual(status, 206)
+            self.assertEqual(response['ETag'], tag)
+            self.assertEqual(body, payload[1048576:])
+            self.assertIn('mmap-later-unsupported', log.read_text().splitlines())
 
 
 if __name__ == '__main__':

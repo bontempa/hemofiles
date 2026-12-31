@@ -192,7 +192,7 @@ priv fn asset(path: str, mime: str) -> Reply needs { std.sys.Fs } {
 }
 
 priv fn dispatch(store: Store, token: str, mut session: Session, r: Request, data: [u8], client: std.os.Fd) -> Reply
-    needs { Linux, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    needs { Linux, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     if r.method == "POST" {
         match r.route {
             "/api/archive" => return media_pack(store,data),

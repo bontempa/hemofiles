@@ -8,10 +8,11 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-static int marked_copy, marked_copy_fallback, marked_splice, copy_calls;
+static int marked_copy, marked_copy_fallback, marked_splice, marked_mmap, copy_calls, mmap_calls;
 static void mark_once(int *flag, const char *line) {
     if (*flag) return;
     *flag = 1;
@@ -33,6 +34,25 @@ static size_t limit(const char *name, size_t fallback) {
     char *end = NULL;
     unsigned long n = strtoul(v, &end, 10);
     return end != v && n > 0 ? (size_t)n : fallback;
+}
+
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    static void *(*real)(void *, size_t, int, int, int, off_t);
+    if (!real) real = dlsym(RTLD_NEXT, "mmap");
+    if (fd >= 0) {
+        const char *m = mode("HF_FAULT_MMAP");
+        if (!strcmp(m, "unsupported")) {
+            mark_once(&marked_mmap, "mmap-unsupported");
+            errno = ENOSYS;
+            return MAP_FAILED;
+        }
+        if (!strcmp(m, "later") && ++mmap_calls > (int)limit("HF_FAULT_MMAP_OK", 1)) {
+            mark_once(&marked_mmap, "mmap-later-unsupported");
+            errno = ENOSYS;
+            return MAP_FAILED;
+        }
+    }
+    return real(addr,length,prot,flags,fd,offset);
 }
 
 ssize_t copy_file_range(int src, off64_t *src_at, int dst, off64_t *dst_at,

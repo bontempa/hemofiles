@@ -138,26 +138,61 @@ priv fn tag_candidate(s: str) -> bool {
 // Hash the exact representation under a read lease. Metadata alone can miss
 // same-size rewrites; keep the lease through streaming so the digest and the
 // bytes describe the same version. Give up rather than advertise an unsafe tag.
-priv fn download_tag(fd: i32, length: u64, client: i32) -> str needs { Linux, std.sys.Clock } {
+// Large files hash through bounded mmap windows to avoid copying every byte
+// through userspace; if mapping fails at any point, continue with pread at the
+// next unprocessed offset using the same hash state and the original deadline.
+priv fn download_tag(fd: i32, length: u64, client: i32) -> str
+    needs { Linux, std.sys.Clock, std.os.Libc } {
     let start = std.sys.Clock.now()
     let hash = std.crypto.Sha256.new()
     let buf = std.bytes.Bytes.new()
     buf.resize(262144,0)
+    let handle = std.os.from_raw(fd)
+    let use_map = length >= 2_097_152
+    let ok = true
     let at: u64 = 0
-    while at < length {
+    while ok && at < length {
         if Linux.disconnected(client) != 0 || Linux.lease_valid(fd) == 0 ||
-            std.sys.Clock.now()-start > 20_000_000_000 { return "" }
+            std.sys.Clock.now()-start > 20_000_000_000 { ok = false; break }
+        if use_map {
+            let size = std.num.min(length-at,4_194_304)
+            let mapped: Option<std.ReadMap> = try {
+                Option<std.ReadMap>.Some(std.os.mmap_ro_fd_at(handle.borrow(),at,size)?)
+            } catch {
+                std.os.Errno { .. } => Option<std.ReadMap>.None
+            }
+            match mapped {
+                .Some(map) => {
+                    let part: u64 = 0
+                    while ok && part < size {
+                        if Linux.disconnected(client) != 0 || Linux.lease_valid(fd) == 0 ||
+                            std.sys.Clock.now()-start > 20_000_000_000 { ok = false; break }
+                        let take = std.num.min(size-part,262144)
+                        let view = map.view_of()
+                        hash.update(view[part..part+take])
+                        part += take
+                    }
+                    let _ = map.close() ?? ()
+                    if !ok { break }
+                    at += size
+                    continue
+                },
+                .None => { use_map = false }
+            }
+        }
         let got = Linux.read(fd,mut buf.slice_mut(0,std.num.min(length-at,buf.len())),at)
-        if got <= 0 { return "" }
+        if got <= 0 { ok = false; break }
         hash.update(buf.view_range(0,got.to_u64()))
         at += got.to_u64()
     }
-    if Linux.lease_valid(fd) == 0 { return "" }
+    if ok && Linux.lease_valid(fd) == 0 { ok = false }
+    let _ = std.os.into_raw(move handle)
+    if !ok { return "" }
     "\"sha256-${std.enc.hex_str(hash.finish())}\""
 }
 
 priv fn download(store: Store, path: str, range: str, if_range: Option<str>, client: i32) -> Reply
-    needs { Linux, std.sys.Clock } {
+    needs { Linux, std.sys.Clock, std.os.Libc } {
     let info = [0i64; 8]
     let fd = open_file(store,path,mut info)
     if fd < 0 { return problem(404,"File unavailable") }
