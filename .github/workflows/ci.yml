@@ -148,7 +148,7 @@ jobs:
             --max-time 3 -fsS "$base/healthz") == '{"status":"ok"}' ]]
           docker exec "$cid" test -s /state/token
           [[ $(docker exec "$cid" stat -c '%a' /state/token) == 600 ]]
-          for path in / /app.js /client.js /client.wasm /style.css /hemocore/{search,ui}.{css,js}; do
+          for path in / /favicon.svg /app.js /client.js /client.wasm /style.css /hemocore/{search,ui}.{css,js}; do
             case "$path" in
               /) asset=web/index.html ;;
               /hemocore/*) asset=${path#/} ;;

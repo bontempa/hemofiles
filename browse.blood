@@ -39,13 +39,48 @@ priv fn browse(store: Store, path: str, query: str) -> Reply needs { Linux, std.
     browse_cached(store,path,query,false,mut ix)
 }
 
+@derive(Copy)
+priv struct ParentDir { fd: i32, mount: u64, writable: bool }
+priv struct CachedParent { path: str, fd: i32, mount: u64, writable: bool }
+priv struct ParentCache { dirs: Vec<CachedParent> = [], next: u64 = 0 }
+
+priv fn parent_dir(store: Store, path: str, dev: i64, ino: i64, mut cache: ParentCache) -> Option<ParentDir> needs { Linux } {
+    for d in cache.dirs {
+        if d.path == path { return .Some(ParentDir { fd: d.fd, mount: d.mount, writable: d.writable }) }
+    }
+    let pfd = lookup(store,path,1)
+    if pfd < 0 { return .None }
+    let m = [0i64; 8]
+    let id = [0u64; 3]
+    if !inspect(store,pfd,mut m) || m[0] != 2 || m[5] != dev || m[6] != ino || Linux.identity(pfd,mut id) != 1 {
+        Linux.close(pfd)
+        return .None
+    }
+    let present = ParentDir { fd: pfd, mount: id[0], writable: m[7] != 0 }
+    if cache.dirs.len() < 8 {
+        cache.dirs.push(CachedParent { path: path.clone(), fd: pfd, mount: id[0], writable: m[7] != 0 })
+    } else {
+        let at = cache.next % cache.dirs.len()
+        Linux.close(cache.dirs[at].fd)
+        cache.dirs[at].path = path.clone()
+        cache.dirs[at].fd = pfd
+        cache.dirs[at].mount = id[0]
+        cache.dirs[at].writable = m[7] != 0
+        cache.next = (at+1) % cache.dirs.len()
+    }
+    .Some(present)
+}
+
 priv fn browse_cached(store: Store, path: str, query: str, ranked: bool, mut ix: FolderIndex) -> Reply
     needs { Linux, std.sys.Clock, std.sys.Fs } {
     let fd = lookup(store,path,1)
     if fd < 0 { clear_index(mut ix); return problem(404,"Folder unavailable") }
     defer Linux.close(fd)
     let m = [0i64; 8]
-    if !inspect(store,fd,mut m) { clear_index(mut ix); return problem(404,"Folder unavailable") }
+    let root_id = [0u64; 3]
+    if !inspect(store,fd,mut m) || Linux.identity(fd,mut root_id) != 1 {
+        clear_index(mut ix); return problem(404,"Folder unavailable")
+    }
     let needle = std.text.lower(query)
     if !needle.is_empty() && excluded(path) { return json("{\"entries\":[],\"truncated\":false}") }
     if ix.ranked != ranked || !reconcile_events(store,mut ix) || !reusable(ix,path,m,needle) {
@@ -62,6 +97,7 @@ priv fn browse_cached(store: Store, path: str, query: str, ranked: bool, mut ix:
     let sums = reconciled(ix)
     checkpoint(store.cache,sums,mut ix)
     let entries: Vec<Entry> = []
+    let parents = ParentCache {}
     let pending = ix.cursor < ix.dirs.len() && !ix.full
     let truncated = ix.broken || ix.gaps || ix.dirty || ix.cursor < ix.dirs.len()
     let hits = if ranked { rank_names(ix,needle,mut truncated) } else { [] }
@@ -75,11 +111,20 @@ priv fn browse_cached(store: Store, path: str, query: str, ranked: bool, mut ix:
         let p = "${ix.dirs[row.parent].path}/${row.name}"
         if !needle.is_empty() && excluded(p) { continue }
         // Treat the index as candidates, not permissions or live metadata.
-        let child = lookup(store,p,0)
-        if child < 0 { ix.dirty = true; truncated = true; continue }
-        defer Linux.close(child)
         let info = [0i64; 8]
-        if !inspect(store,child,mut info) { ix.dirty = true; truncated = true; continue }
+        let parent_writable = false
+        let kind: i32 = 0
+        if row.parent == 0 {
+            parent_writable = m[7] != 0
+            kind = Linux.leaf_stat(fd,row.name,root_id[0],1,mut info)
+        } else {
+            let .Some(parent) = parent_dir(store,ix.dirs[row.parent].path,ix.dirs[row.parent].dev,ix.dirs[row.parent].ino,mut parents) else {
+                ix.dirty = true; truncated = true; continue
+            }
+            parent_writable = parent.writable
+            kind = Linux.leaf_stat(parent.fd,row.name,parent.mount,1,mut info)
+        }
+        if kind < 0 || !acceptable(store,info) { ix.dirty = true; truncated = true; continue }
         if entries.len() == 1000 { limited = true; break }
         let dir = info[0] == 2
         let sum = Sum { bytes: info[1].to_u64(), partial: false }
@@ -89,14 +134,10 @@ priv fn browse_cached(store: Store, path: str, query: str, ranked: bool, mut ix:
             if dir { sum = Sum { bytes: 0, partial: true } }
         } else if dir { sum = sums[row.folder] }
         if sum.partial { truncated = true }
-        let writable = m[7] != 0 && info[7] != 0
-        if row.parent != 0 {
-            let parent = lookup(store,ix.dirs[row.parent].path,1)
-            writable = parent >= 0 && Linux.access(parent,1) != 0 && info[7] != 0
-            if parent >= 0 { Linux.close(parent) }
-        }
+        let writable = parent_writable && info[7] != 0
         entries.push(Entry { name: row.name.clone(), path: p, dir, size: sum.bytes, partial: sum.partial, modified: info[2], writable })
     }
+    for d in parents.dirs { Linux.close(d.fd) }
     let omitted = ix.omitted
     if ix.full || (ix.cursor == ix.dirs.len() && (ix.ifd < 0 || ix.broken)) { clear_index(mut ix) }
     json("{\"writable\":${m[7] != 0},\"entries\":${std.json.encode(entries)},\"truncated\":${truncated || limited},\"limited\":$limited,\"incomplete\":$truncated,\"pending\":$pending,\"omitted\":$omitted}")

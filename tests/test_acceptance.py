@@ -327,6 +327,7 @@ class Hemofiles(unittest.TestCase):
             for invalid in ('W/'+tag, '', f'{tag}, {tag}', 'Wed, 21 Oct 2015 07:28:00 GMT'):
                 headers, body = read(invalid, 200)
                 self.assertNotIn('Content-Range', headers)
+                self.assertNotIn('ETag', headers)
                 self.assertEqual(body, data)
 
             # Same inode and size, with mtime restored after changing bytes.
@@ -347,6 +348,24 @@ class Hemofiles(unittest.TestCase):
                 self.assertEqual(body, changed)
         finally:
             file.unlink()
+
+    def test_large_range_skips_prehash(self):
+        path = HDD + '/large-sparse'
+        file = self.root / path
+        size = 8 * 1024**3
+        try:
+            with file.open('wb') as f:
+                f.truncate(size)
+            started = time.monotonic()
+            headers, body = self.call('download', path=path, status=206,
+                                      headers={'Range': 'bytes=4096-8191'})
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 5, 'plain Range seek waited for a full prehash')
+            self.assertEqual(headers['Content-Range'], f'bytes 4096-8191/{size}')
+            self.assertNotIn('ETag', headers)
+            self.assertEqual(body, bytes(4096))
+        finally:
+            file.unlink(missing_ok=True)
 
     def test_containment(self):
         box = self.root / HDD / 'containment'

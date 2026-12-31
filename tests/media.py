@@ -22,7 +22,13 @@ class Media(Hemofiles):
         self.assertEqual(status, 200)
         csp = headers['Content-Security-Policy']
         self.assertIn("; script-src 'self' 'wasm-unsafe-eval';", csp)
+        self.assertIn("img-src 'self' blob:;", csp)
+        self.assertNotIn("data:", csp)
         self.assertNotIn("'unsafe-eval'", csp)
+        status, headers, body = request(self.port, 'GET', '/favicon.svg')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get_content_type(), 'image/svg+xml')
+        self.assertTrue(body.lstrip().startswith(b'<svg'))
         for asset, mime in [('hemocore/search.js', 'text/javascript'), ('hemocore/search.css', 'text/css'),
                             ('hemocore/ui.js', 'text/javascript'), ('hemocore/ui.css', 'text/css')]:
             status, headers, body = request(self.port, 'GET', '/' + asset)

@@ -4,9 +4,13 @@ import http.client
 import json
 import os
 import select
+import shutil
 import socket
+import subprocess
+import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 import test_acceptance as harness
@@ -307,6 +311,110 @@ class Transfers(harness.Hemofiles):
         self.barrier()
 
 
+class FastPaths(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cc = shutil.which('cc') or shutil.which('clang-18') or shutil.which('clang')
+        if not cc:
+            raise unittest.SkipTest('no C compiler for transfer fault shims')
+        cls.build = tempfile.TemporaryDirectory(prefix='hemofiles-faults-')
+        cls.addClassCleanup(cls.build.cleanup)
+        cls.lib = Path(cls.build.name) / 'transfer_fastpath_faults.so'
+        subprocess.run([cc, '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
+                        '-o', str(cls.lib), 'tests/transfer_fastpath_faults.c', '-ldl'],
+                       cwd=harness.REPO, check=True)
+
+    @contextmanager
+    def server(self, **fault):
+        with tempfile.TemporaryDirectory(prefix='hemofiles-fast-') as tmp:
+            base = Path(tmp).resolve()
+            root, token = harness.fixtures(base)
+            with socket.socket() as probe:
+                probe.bind((harness.HOST, 0))
+                port = probe.getsockname()[1]
+            log = base / 'faults.log'
+            env = os.environ.copy()
+            env.update({'LD_PRELOAD': str(self.lib), 'HF_FAULT_LOG': str(log)})
+            env.update(fault)
+            proc = subprocess.Popen(
+                ['./run.sh', '--root', str(root), '--token-file', str(token),
+                 '--port', str(port)], cwd=harness.REPO, env=env, start_new_session=True)
+            try:
+                deadline = time.monotonic() + 180
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        raise RuntimeError(f'run.sh exited: {proc.returncode}')
+                    try:
+                        status, _, data = harness.request(port, 'GET', '/healthz')
+                    except (OSError, http.client.HTTPException):
+                        time.sleep(.02)
+                        continue
+                    if status == 200 and json.loads(data) == {'status': 'ok'}:
+                        break
+                    raise RuntimeError(f'healthz: {status} {data[:120]!r}')
+                else:
+                    raise TimeoutError('No health response')
+                origin = f'http://{harness.HOST}:{port}'
+                headers = {'Origin': origin, 'X-Hemofiles': '1'}
+                status, response, _ = harness.request(
+                    port, 'POST', '/api/login', json.dumps({'token': token.read_text()}), headers)
+                self.assertEqual(status, 200)
+                headers['Cookie'] = response['Set-Cookie'].split(';')[0]
+                yield root, port, headers, log
+            finally:
+                harness.stop(proc)
+
+    def upload(self, port, headers, dest, data):
+        status, _, body = harness.request(
+            port, 'POST', '/api/upload?path=' + dest, data, headers)
+        self.assertEqual(status, 200, body)
+
+    def copy(self, port, headers, src, dest):
+        status, _, body = harness.request(
+            port, 'POST', '/api/copy', json.dumps({'path': src, 'to': dest}), headers)
+        self.assertEqual(status, 200, body)
+
+    def test_kernel_paths_are_used(self):
+        payload = BLOCK[:131072]
+        with self.server() as (root, port, headers, log):
+            self.upload(port, headers, harness.HDD + '/fast-upload', payload)
+            self.assertEqual((root / harness.HDD / 'fast-upload').read_bytes(), payload)
+            self.copy(port, headers, harness.HDD + '/fast-upload', harness.SSD + '/fast-copy')
+            self.assertEqual((root / harness.SSD / 'fast-copy').read_bytes(), payload)
+            markers = set(log.read_text().splitlines())
+            self.assertIn('splice', markers)
+            self.assertIn('copy-file-range', markers)
+
+    def test_upload_short_and_fallback(self):
+        payload = bytes(range(256)) * 600
+        for mode, marker in [
+            ({'HF_FAULT_SPLICE': 'short', 'HF_FAULT_SPLICE_LIMIT': '37'}, 'splice-short'),
+            ({'HF_FAULT_SPLICE': 'unsupported'}, 'splice-unsupported'),
+            ({'HF_FAULT_SPLICE': 'drain'}, 'splice-pipe-drain-fallback'),
+        ]:
+            with self.subTest(mode=mode), self.server(**mode) as (root, port, headers, log):
+                self.upload(port, headers, harness.SSD + '/short-upload', payload)
+                self.assertEqual((root / harness.SSD / 'short-upload').read_bytes(), payload)
+                self.assertIn(marker, log.read_text().splitlines())
+
+    def test_copy_short_and_fallback(self):
+        payload = bytes(range(256)) * 600
+        for mode, marker in [
+            ({'HF_FAULT_COPY': 'short', 'HF_FAULT_COPY_LIMIT': '37'}, 'copy-file-range-short'),
+            ({'HF_FAULT_COPY': 'partial', 'HF_FAULT_COPY_LIMIT': '37',
+              'HF_FAULT_COPY_CALLS': '2'}, 'copy-file-range-partial-fallback'),
+            ({'HF_FAULT_COPY': 'exdev'}, 'copy-file-range-exdev'),
+        ]:
+            with self.subTest(mode=mode), self.server(**mode) as (root, port, headers, log):
+                source = root / harness.HDD / 'short-source'
+                source.write_bytes(payload)
+                self.copy(port, headers, harness.HDD + '/short-source', harness.SSD + '/short-copy')
+                self.assertEqual((root / harness.SSD / 'short-copy').read_bytes(), payload)
+                self.assertEqual(source.read_bytes(), payload)
+                self.assertIn(marker, log.read_text().splitlines())
+
+
 if __name__ == '__main__':
-    suite = unittest.TestSuite(Transfers(n) for n in vars(Transfers) if n.startswith('test_'))
+    suite = unittest.TestSuite([Transfers(n) for n in vars(Transfers) if n.startswith('test_')] +
+                               [FastPaths(n) for n in vars(FastPaths) if n.startswith('test_')])
     raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

@@ -37,9 +37,21 @@ priv fn still(store: Store, path: str, pinned: i32) -> bool needs { Linux } {
 
 priv fn stream_file(src: i32, dst: i32, size: u64, mut t: Transfer) -> bool needs { Linux, std.sys.Clock } {
     let pos: u64 = 0
+    // copy_file_range works on the pinned descriptors; unsupported or
+    // cross-device pairs fall back once to the same pread/write loop below.
+    let direct = true
     while pos < size {
         if !active(t) { return false }
-        let n = Linux.read(src,mut t.bytes.slice_mut(0,std.num.min(65536,size-pos)),pos)
+        let take = std.num.min(65536,size-pos)
+        if direct {
+            let n = Linux.copy_range(src,dst,pos,take)
+            if n > 0 {
+                pos += n.to_u64()
+                continue
+            }
+            direct = false
+        }
+        let n = Linux.read(src,mut t.bytes.slice_mut(0,take),pos)
         if n <= 0 || Linux.write(dst,t.bytes.view_range(0,n.to_u64())) != n { return false }
         pos += n.to_u64()
     }

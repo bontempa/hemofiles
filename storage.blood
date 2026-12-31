@@ -31,12 +31,15 @@ priv extern service Linux {
     fn close(fd: i32) = "hf_close";
     fn reader(fd: i32) -> i32 = "hf_reader";
     fn stat(fd: i32, mut info: [i64]) -> i32 = "hf_stat";
+    fn leaf_stat(fd: i32, name: [u8], mount: u64, access: i32, mut info: [i64]) -> i32 = "hf_leaf_stat";
     fn peek(fd: i32, name: [u8], mut info: [i64]) -> i32 = "hf_peek";
     fn space(fd: i32, mut info: [u64]) -> i32 = "hf_space";
     fn dir(fd: i32) -> u64 = "hf_dir";
     fn end(handle: u64) = "hf_end";
     fn next(handle: u64, mut name: [u8]) -> i32 = "hf_next";
     fn read(fd: i32, mut bytes: [u8], offset: u64) -> i64 = "hf_read";
+    fn copy_range(src: i32, dst: i32, offset: u64, len: u64) -> i64 = "hf_transfer_copy_range";
+    fn splice(src: i32, dst: i32, len: u64) -> i64 = "hf_transfer_splice";
     fn fs_type(fd: i32) -> u32 = "hf_fs_type";
     fn lease_read(fd: i32) -> i32 = "hf_lease_read";
     fn lease_valid(fd: i32) -> i32 = "hf_lease_valid";
@@ -105,10 +108,14 @@ priv fn lookup(store: Store, path: str, dir: i32) -> i32 needs { Linux } {
     -1
 }
 
-priv fn inspect(store: Store, fd: i32, mut info: [i64]) -> bool needs { Linux } {
-    if Linux.stat(fd, mut info) != 0 { return false }
+priv fn acceptable(store: Store, info: [i64]) -> bool {
     info[0] == 2 || (info[0] == 1 && info[3] == 1 &&
         (info[5] != store.token_dev || info[6] != store.token_ino))
+}
+
+priv fn inspect(store: Store, fd: i32, mut info: [i64]) -> bool needs { Linux } {
+    if Linux.stat(fd, mut info) != 0 { return false }
+    acceptable(store,info)
 }
 
 priv fn open_file(store: Store, path: str, mut info: [i64]) -> i32 needs { Linux } {

@@ -145,7 +145,7 @@ priv fn add_bytes(mut f: Folder, n: u64) {
     if n > std.u64.MAX-f.bytes { f.known = false } else { f.bytes += n }
 }
 
-priv fn record(store: Store, fd: i32, name: str, needle: str, mut ix: FolderIndex) needs { Linux } {
+priv fn record(store: Store, fd: i32, mount: u64, name: str, needle: str, mut ix: FolderIndex) needs { Linux } {
     let at = ix.cursor
     let path = "${ix.dirs[at].path}/$name"
     if !safe_name(name) || path.len() > 4095 { leave_out(store,fd,name,path,mut ix); return }
@@ -158,11 +158,9 @@ priv fn record(store: Store, fd: i32, name: str, needle: str, mut ix: FolderInde
         }
         ix.included.push(at)
     }
-    let child = Linux.open(fd,name,0)
-    if child < 0 { leave_out(store,fd,name,path,mut ix); return }
-    defer Linux.close(child)
     let m = [0i64; 8]
-    if !inspect(store,child,mut m) { leave_out(store,fd,name,path,mut ix); return }
+    let kind = Linux.leaf_stat(fd,name,mount,0,mut m)
+    if kind < 0 || !acceptable(store,m) { leave_out(store,fd,name,path,mut ix); return }
     let folder: u64 = 0
     if m[0] == 2 {
         folder = ix.dirs.len()
@@ -187,7 +185,9 @@ priv fn scan_dir(store: Store, needle: str, until: u64, stop: u64, mut ix: Folde
     if fd < 0 { miss(mut ix); return true }
     defer Linux.close(fd)
     let m = [0i64; 8]
-    if !inspect(store,fd,mut m) || m[5] != ix.dirs[at].dev || m[6] != ix.dirs[at].ino {
+    let id = [0u64; 3]
+    if !inspect(store,fd,mut m) || m[5] != ix.dirs[at].dev || m[6] != ix.dirs[at].ino ||
+        Linux.identity(fd,mut id) != 1 {
         miss(mut ix); return true
     }
     if ix.stream == 0 {
@@ -216,7 +216,7 @@ priv fn scan_dir(store: Store, needle: str, until: u64, stop: u64, mut ix: Folde
         let name = buf.to_str_range(0,n.to_u64()) ?? ""
         if name == "." || name == ".." { continue }
         ix.visits += 1
-        record(store,fd,name,needle,mut ix)
+        record(store,fd,id[0],name,needle,mut ix)
     }
     false
 }

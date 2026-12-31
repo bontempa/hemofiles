@@ -354,11 +354,17 @@ function updateSelection(view=selection()) {
 }
 const viewer=$('#viewer'), viewBody=$('#viewBody'), viewStatus=$('#viewStatus');
 let viewing=0, memberFilter, viewRequest;
+const imageUrls=new Set();
+function releaseImageUrl(href) {
+  if(imageUrls.delete(href)) URL.revokeObjectURL(href);
+}
 function clearViewer() {
   viewRequest?.abort();
   viewRequest=undefined;
   memberFilter?.destroy();
   memberFilter=undefined;
+  viewer.querySelectorAll('img[src^="blob:"]').forEach(img=>img.removeAttribute('src'));
+  for(const href of [...imageUrls]) releaseImageUrl(href);
   viewBody.replaceChildren();
 }
 viewer.addEventListener('keydown',event=>{
@@ -399,18 +405,10 @@ function imageData(blob,signal) {
   signal.throwIfAborted();
   const plan=client.viewerPlan({event:'image_blob',mime:blob.type,length:blob.size});
   if(!plan.allowed) throw Error(plan.status);
-  // The FileReader boundary independently enforces MIME and allocation limits.
+  // Independently enforce the renderer's MIME and allocation limits.
   if(blob.type!=='image/png' || blob.size>16*1024*1024) throw Error('Cannot display image.');
-  // CSP permits data: images, not blob: images. Abort the read with the viewer.
-  return new Promise((resolve,reject)=>{
-    const reader=new FileReader(), abort=()=>reader.abort();
-    signal.addEventListener('abort',abort,{once:true});
-    reader.onloadend=()=>signal.removeEventListener('abort',abort);
-    reader.onload=()=>resolve(reader.result);
-    reader.onerror=()=>reject(reader.error);
-    reader.onabort=()=>reject(signal.reason);
-    reader.readAsDataURL(blob);
-  });
+  // Keep the PNG as a blob and hand the viewer an object URL instead of a base64 copy.
+  return blob;
 }
 async function viewerGet(plan,request) {
   const query=new URLSearchParams(plan.params), {signal}=request.controller;
@@ -506,10 +504,19 @@ function showResult(route,result,file,request) {
   viewStatus.textContent=plan.status;
   switch(plan.mode) {
     case 'image': {
+      const href=URL.createObjectURL(result);
+      imageUrls.add(href);
+      const release=()=>releaseImageUrl(href);
       const img=el('img'); img.alt=file;
-      img.onload=()=>{ if(viewerCurrent(request)) viewStatus.textContent=client.viewerPlan({event:'image',width:img.naturalWidth,height:img.naturalHeight}).status; };
-      img.onerror=()=>{ if(viewerCurrent(request)) viewStatus.textContent=client.viewerPlan({event:'image_error'}).status; };
-      img.src=result; viewBody.append(img);
+      img.onload=()=>{
+        if(viewerCurrent(request)) viewStatus.textContent=client.viewerPlan({event:'image',width:img.naturalWidth,height:img.naturalHeight}).status;
+        release();
+      };
+      img.onerror=()=>{
+        if(viewerCurrent(request)) viewStatus.textContent=client.viewerPlan({event:'image_error'}).status;
+        release();
+      };
+      img.src=href; viewBody.append(img);
       break;
     }
     case 'checksum': {

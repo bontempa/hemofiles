@@ -34,9 +34,18 @@ priv struct Grep {
     result: GrepResult = GrepResult {}
 }
 
+priv fn cancelled(g: Grep) -> bool needs { Linux, std.sys.Clock } {
+    std.sys.Clock.now() >= g.until || Linux.disconnected(g.client) != 0
+}
+
 priv fn stopped(g: Grep) -> bool needs { Linux, std.sys.Clock } {
     g.result.entries.len() >= 200 || g.visits >= 200_000 || g.bytes >= 536_870_912 ||
-        std.sys.Clock.now() >= g.until || Linux.disconnected(g.client) != 0
+        cancelled(g)
+}
+
+// Cancel checks cost a poll and a clock read, so batch them by both limits.
+priv fn check_due(at: u64, checked: u64, lines: u64) -> bool {
+    at == checked || lines >= 64 || at-checked >= 65_536
 }
 
 priv fn grep_pattern(r: Request) -> str {
@@ -78,8 +87,14 @@ priv fn grep_lines(text: str, matcher: regex.Matcher, mut hit: FileHit, mut g: G
     needs { Linux, std.sys.Clock } {
     let at: u64 = 0
     let line: u64 = 1
+    let checked: u64 = 0
+    let since: u64 = 0
     while at < text.len() {
-        if std.sys.Clock.now() >= g.until || Linux.disconnected(g.client) != 0 { g.result.truncated = true; return }
+        if check_due(at,checked,since) {
+            if cancelled(g) { g.result.truncated = true; return }
+            checked = at
+            since = 0
+        }
         let next = text.find_from("\n",at) ?? text.len()
         let end = if next > at && text[at..next].ends_with("\r") { next-1 } else { next }
         if end-at > 65_536 { g.result.truncated = true }
@@ -92,6 +107,7 @@ priv fn grep_lines(text: str, matcher: regex.Matcher, mut hit: FileHit, mut g: G
         }
         at = next+1
         line += 1
+        since += 1
     }
 }
 
@@ -189,4 +205,11 @@ priv fn grep(store: Store, r: Request, client: i32) -> Reply needs { Linux, std.
     }
     if stopped(g) { g.result.truncated = true }
     json(std.json.encode(g.result))
+}
+
+test "grep cancellation checks stay bounded by both lines and bytes" {
+    assert check_due(0,0,0)
+    assert !check_due(65_535,0,63)
+    assert check_due(65_536,0,1)
+    assert check_due(1,0,64)
 }

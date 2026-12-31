@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -91,6 +92,55 @@ int hf_stat(int fd, int64_t *out, size_t n) {
     out[6] = st.st_ino;
     out[7] = !faccessat(fd,"",W_OK| (S_ISDIR(st.st_mode)? X_OK:0),AT_EMPTY_PATH|AT_EACCESS);
     return 0;
+}
+// Resolve one leaf below a pinned directory and read its metadata without
+// allocating a descriptor. Mount membership, symlink refusal and effective
+// access are checked explicitly; fall back to the descriptor path if statx
+// cannot report the mount id.
+static int leaf_fallback(int fd, const char *p, int access, int64_t *out) {
+    struct open_how how = {
+        .flags = O_CLOEXEC | O_PATH,
+        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV
+    };
+    int child = syscall(SYS_openat2,fd,p,&how,sizeof how);
+    if (child < 0) return errno == ENOENT ? -2 : -1;
+    struct stat st;
+    if (fstat(child,&st)) { close(child); return -1; }
+    int kind = S_ISDIR(st.st_mode) ? 2 : S_ISREG(st.st_mode) ? 1 : 0;
+    out[0] = kind;
+    out[1] = st.st_size;
+    out[2] = st.st_mtime;
+    out[3] = st.st_nlink;
+    out[4] = st.st_mode & 0777;
+    out[5] = st.st_dev;
+    out[6] = st.st_ino;
+    out[7] = access ? !faccessat(child,"",W_OK|(S_ISDIR(st.st_mode)?X_OK:0),AT_EMPTY_PATH|AT_EACCESS) : 0;
+    close(child);
+    return kind;
+}
+int hf_leaf_stat(int fd, const uint8_t *s, size_t len, uint64_t mount, int access, int64_t *out, size_t n) {
+    char p[PATH_MAX];
+    if (n < 8 || leaf(p,s,len)) return -1;
+    struct statx st;
+    unsigned want = STATX_BASIC_STATS | STATX_MNT_ID;
+    if (statx(fd,p,AT_SYMLINK_NOFOLLOW|AT_STATX_SYNC_AS_STAT,want,&st)) {
+        if (errno == ENOENT) return -2;
+        if (errno == ENOSYS || errno == EINVAL) return leaf_fallback(fd,p,access,out);
+        return -1;
+    }
+    unsigned need = STATX_TYPE|STATX_MODE|STATX_NLINK|STATX_INO|STATX_SIZE|STATX_MTIME|STATX_MNT_ID;
+    if ((st.stx_mask & need) != need) return leaf_fallback(fd,p,access,out);
+    if (st.stx_mnt_id != mount) return -3;
+    int kind = S_ISDIR(st.stx_mode) ? 2 : S_ISREG(st.stx_mode) ? 1 : 0;
+    out[0] = kind;
+    out[1] = st.stx_size;
+    out[2] = st.stx_mtime.tv_sec;
+    out[3] = st.stx_nlink;
+    out[4] = st.stx_mode & 0777;
+    out[5] = (int64_t)makedev(st.stx_dev_major,st.stx_dev_minor);
+    out[6] = st.stx_ino;
+    out[7] = access ? faccessat(fd,p,W_OK|(kind == 2 ? X_OK : 0),AT_EACCESS|AT_SYMLINK_NOFOLLOW) == 0 : 0;
+    return kind;
 }
 int hf_space(int fd, uint64_t *out, size_t n) {
     struct statvfs st;
@@ -211,4 +261,73 @@ int hf_leaf_state(int fd,const uint8_t *s,size_t n) {
     if (leaf(p,s,n)) return -1;
     if (fstatat(fd,p,&st,AT_SYMLINK_NOFOLLOW)==0) return 1;
     return errno==ENOENT ? 0 : -1;
+}
+
+// Kernel-assisted transfer fast paths. Both return bytes moved (0 at EOF).
+// Negative codes tell Blood whether to use its 64 KiB read/write fallback:
+// -1 unsupported for this pair, -2 socket timeout/break (upload), -3 I/O.
+int64_t hf_transfer_copy_range(int src, int dst, uint64_t offset, uint64_t len) {
+    if (!len) return 0;
+    if (offset > (uint64_t)INT64_MAX || len > (uint64_t)SSIZE_MAX) return -1;
+    loff_t at = (loff_t)offset;
+    ssize_t n;
+    do {
+        n = copy_file_range(src,&at,dst,NULL,(size_t)len,0);
+    } while (n < 0 && errno == EINTR);
+    if (n >= 0) return (int64_t)n;
+    if (errno == EXDEV || errno == EINVAL || errno == ENOSYS ||
+        errno == EOPNOTSUPP || errno == EPERM || errno == EACCES) return -1;
+    return -3;
+}
+// splice needs one pipe endpoint. The worker handles one request per process,
+// so a reusable private pipe avoids setup per chunk and closes at worker exit.
+static int transfer_pipe[2] = {-1,-1};
+int64_t hf_transfer_splice(int src, int dst, uint64_t len) {
+    if (!len) return 0;
+    if (len > 1048576) len = 1048576;
+    if (transfer_pipe[0] < 0) {
+        if (pipe2(transfer_pipe,O_CLOEXEC) != 0) return -1;
+        (void)fcntl(transfer_pipe[0],F_SETPIPE_SZ,1048576);
+    }
+    ssize_t got;
+    do {
+        got = splice(src,NULL,transfer_pipe[1],NULL,(size_t)len,SPLICE_F_MOVE);
+    } while (got < 0 && errno == EINTR);
+    if (got == 0) return 0;
+    if (got < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT ||
+            errno == ECONNRESET || errno == ENOTCONN || errno == EPIPE) return -2;
+        if (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP ||
+            errno == EPERM || errno == EACCES || errno == EXDEV) return -1;
+        return -3;
+    }
+    size_t left = (size_t)got;
+    while (left > 0) {
+        ssize_t put;
+        do {
+            put = splice(transfer_pipe[0],NULL,dst,NULL,left,SPLICE_F_MOVE);
+        } while (put < 0 && errno == EINTR);
+        if (put <= 0) break;
+        left -= (size_t)put;
+    }
+    if (left > 0) {
+        // The bytes already left the socket. Finish from the pipe with plain
+        // read/write rather than dropping them or retrying a socket receive.
+        char buf[65536];
+        while (left > 0) {
+            size_t take = left < sizeof buf ? left : sizeof buf;
+            ssize_t r;
+            do { r = read(transfer_pipe[0],buf,take); } while (r < 0 && errno == EINTR);
+            if (r <= 0) return -3;
+            size_t off = 0;
+            while (off < (size_t)r) {
+                ssize_t w;
+                do { w = write(dst,buf+off,(size_t)r-off); } while (w < 0 && errno == EINTR);
+                if (w <= 0) return -3;
+                off += (size_t)w;
+            }
+            left -= (size_t)r;
+        }
+    }
+    return (int64_t)got;
 }

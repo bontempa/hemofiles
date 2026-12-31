@@ -7,6 +7,6 @@ if [[ $# != 2 || ! $1 =~ ^hemofiles-[0-9a-zA-Z.-]+-linux-(amd64|arm64)$ ]]; then
 fi
 [[ -x hemofiles && -s web/client.wasm ]]
 tar -czf "$2" --transform="s,^,$1/," -- \
-  hemofiles web/index.html web/style.css web/app.js web/client.js web/client.wasm \
+  hemofiles web/index.html web/favicon.svg web/style.css web/app.js web/client.js web/client.wasm \
   hemocore/ui.css hemocore/ui.js hemocore/search.css hemocore/search.js \
   LICENSE THIRD_PARTY.md README.md docs deploy

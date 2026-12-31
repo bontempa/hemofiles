@@ -1,7 +1,7 @@
 # hemofiles
 
 [![CI](https://github.com/bontempa/hemofiles/actions/workflows/ci.yml/badge.svg)](https://github.com/bontempa/hemofiles/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.1.0-blue)](package.blood)
+[![Version](https://img.shields.io/badge/version-0.1.1-blue)](package.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 hemofiles is a web file manager for the disks of one Linux machine. Browse, search, upload, download, copy, move and delete from a computer or phone. It is a single program written in [Blood](https://github.com/anomalyco/blood), with a small web page and no database server.
@@ -41,7 +41,7 @@ Choose a release that publishes an image in [GitHub Container Registry](https://
 Run the demo on Linux 5.8 or later. The token profile binds to IPv4 loopback inside the container, so use Linux host networking, not `-p` or Compose `ports`. This example uses temporary storage, no host files and no Docker socket:
 
 ```sh
-version=0.1.0
+version=0.1.1
 docker run -d --rm --name hemofiles-demo --network host \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --tmpfs /state:uid=10001,gid=10001,mode=0700,size=32m \

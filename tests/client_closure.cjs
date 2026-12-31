@@ -5,7 +5,7 @@ const {join} = require('node:path');
 const {chromium} = require('playwright-core');
 const origin = 'http://127.0.0.1:32178';
 const assets = new Map([
-  ['/', 'web/index.html'], ['/client.wasm','web/client.wasm'],
+  ['/', 'web/index.html'], ['/favicon.svg','web/favicon.svg'], ['/client.wasm','web/client.wasm'],
   ...['app.js','client.js','style.css'].map(name=>['/'+name,'web/'+name]),
   ...['ui.js','ui.css','search.js','search.css'].map(name=>['/hemocore/'+name,'hemocore/'+name])
 ]);

@@ -19,11 +19,26 @@ priv fn create(store: Store, dest: str, client: std.os.Fd, prefix: [u8], length:
     // Header reads can include the start (or all) of the raw body.
     if Linux.write(tmp,prefix) != prefix.len().to_i64() { return problem(507,"Upload write failed") }
     let left = length-prefix.len()
+    // Splice through the native helper first; unsupported descriptors switch
+    // once to the buffered receive path with the same timeout checks.
+    let direct = true
+    let raw = client.borrow().raw_fd()
     while left > 0 {
         // Allow 20 seconds of slack, then require 64 KiB/s on average.
         let elapsed = std.sys.Clock.now()-started
         if elapsed > 28_800_000_000_000 || elapsed/1_000_000_000 > 20+(length-left)/65536 {
             return problem(408,"Upload timed out")
+        }
+        if direct {
+            let n = Linux.splice(raw,tmp,std.num.min(left,1_048_576))
+            if n > 0 {
+                left -= n.to_u64()
+                continue
+            }
+            if n == 0 { return problem(400,"Incomplete upload") }
+            if n == -2 { return problem(408,"Upload interrupted") }
+            if n != -1 { return problem(507,"Upload write failed") }
+            direct = false
         }
         buf.clear()
         let n = std.sys.Net.recv_upto(client,mut buf,std.num.min(left,65536)) ?? return problem(408,"Upload interrupted")
@@ -110,6 +125,16 @@ priv fn interval(header: str, size: u64) -> Option<Span> {
     .Some(Span { start: first, end: std.num.min(size-1,last) })
 }
 
+// Only the exact strong form this server emits can ever match a response tag;
+// weak, dated and malformed If-Range values already fall back to a full 200.
+priv fn tag_candidate(s: str) -> bool {
+    if s.len() != 73 || !s.starts_with("\"sha256-") || !s.ends_with("\"") { return false }
+    for c in s[8..s.len()-1].chars() {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
 // Hash the exact representation under a read lease. Metadata alone can miss
 // same-size rewrites; keep the lease through streaming so the digest and the
 // bytes describe the same version. Give up rather than advertise an unsafe tag.
@@ -136,10 +161,18 @@ priv fn download(store: Store, path: str, range: str, if_range: Option<str>, cli
     let info = [0i64; 8]
     let fd = open_file(store,path,mut info)
     if fd < 0 { return problem(404,"File unavailable") }
+    // A plain Range request cannot use If-Range, and a weak, dated or malformed
+    // validator can never match the optional strong tag. Avoid prehashing the
+    // whole file for those large media seeks.
+    let wants_tag = range == "" || (if_range is .Some(value) && tag_candidate(value))
     let tag = ""
+    let leased = false
     if lease_read(fd) {
-        if inspect(store,fd,mut info) && info[1] >= 0 { tag = download_tag(fd,info[1].to_u64(),client) }
-        if tag == "" { Linux.lease_drop(fd) }
+        leased = true
+        if wants_tag {
+            if inspect(store,fd,mut info) && info[1] >= 0 { tag = download_tag(fd,info[1].to_u64(),client) }
+            if tag == "" { Linux.lease_drop(fd); leased = false }
+        }
     }
     if tag == "" && (!inspect(store,fd,mut info) || info[1] < 0) {
         Linux.close(fd)
@@ -149,7 +182,7 @@ priv fn download(store: Store, path: str, range: str, if_range: Option<str>, cli
     let parts = path.split("/")
     let name = ""
     std.enc.push_percent(mut name,parts[parts.len()-1],.Component)
-    let r = Reply { file: fd, mime: "application/octet-stream", length, leased: tag != "",
+    let r = Reply { file: fd, mime: "application/octet-stream", length, leased,
         extra: "Accept-Ranges: bytes\r\nContent-Disposition: attachment; filename*=UTF-8''$name\r\n" }
     if tag != "" { r.extra.push("ETag: $tag\r\n") }
     // Dates, weak tags, malformed tags and unvalidated versions cannot resume.
@@ -175,6 +208,16 @@ test "single byte ranges" {
     assert interval("bytes=0-1,3-4",5) is .None
     assert interval("bytes=-0",5) is .None
 }
+test "if-range candidates require the exact strong tag form" {
+    assert tag_candidate("\"sha256-0000000000000000000000000000000000000000000000000000000000000000\"")
+    assert !tag_candidate("\"sha256-000000000000000000000000000000000000000000000000000000000000000\"")
+    assert !tag_candidate("\"sha256-0000000000000000000000000000000000000000000000000000000000000000\"x")
+    assert !tag_candidate("W/\"sha256-0000000000000000000000000000000000000000000000000000000000000000\"")
+    assert !tag_candidate("\"sha256-000000000000000000000000000000000000000000000000000000000000000G\"")
+    assert !tag_candidate("Wed, 21 Oct 2015 07:28:00 GMT")
+    assert !tag_candidate("")
+}
+
 test "actions require one complete document" {
     assert (try std.json.decode<Action>("{\"path\":\"x\"}")).ok() is .Some(a) && a.confirm is .None
     assert (try std.json.decode<Action>("{\"path\":\"x\",\"confirm\":true} false")).ok() is .None

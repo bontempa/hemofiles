@@ -18,6 +18,17 @@ async function exercise(browser, width) {
     await page.addInitScript(() => {
       const Instance = WebAssembly.Instance;
       window.coreCalls = {theme:0, contains:0};
+      window.blobUrls = {created:new Set(), revoked:new Set()};
+      const create = URL.createObjectURL, revoke = URL.revokeObjectURL;
+      URL.createObjectURL = blob => {
+        const url = create.call(URL, blob);
+        window.blobUrls.created.add(url);
+        return url;
+      };
+      URL.revokeObjectURL = url => {
+        window.blobUrls.revoked.add(url);
+        return revoke.call(URL, url);
+      };
       WebAssembly.Instance = new Proxy(Instance,{construct(ctor,args){
         const instance = new ctor(...args);
         if (!instance.exports.hc_version) return instance;
@@ -42,9 +53,13 @@ async function exercise(browser, width) {
     assert(!calls.includes('/api/preview'));
     await page.click('#preview');
     await page.waitForSelector('#viewBody img');
+    assert.match(await page.locator('#viewBody img').getAttribute('src'), /^blob:/);
     await page.locator('#viewBody img').evaluate(img=>img.decode());
     assert.equal(await page.locator('#viewBody img').evaluate(img=>img.naturalWidth),18);
     assert.match(await page.locator('#viewStatus').textContent(), /^18 × \d+ pixels$/);
+    const blobUrls=await page.evaluate(()=>({created:[...window.blobUrls.created],revoked:[...window.blobUrls.revoked]}));
+    assert(blobUrls.created.length>=1,'preview must use an object URL');
+    assert(blobUrls.created.every(url=>blobUrls.revoked.includes(url)),'preview object URL must be revoked');
     await page.keyboard.press('Escape');
     await page.click('#clear');
     for (const name of ['picture.tif','picture.tiff','picture.tga']) {

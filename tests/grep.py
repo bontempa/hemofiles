@@ -88,6 +88,12 @@ class Grep(unittest.TestCase):
         self.assertTrue(result['truncated'])
         self.assertFalse(result['entries'])
 
+    def test_many_lines(self):
+        (self.folder/'many.txt').write_text('line\n'*20_001 + 'needle\n')
+        result = self.grep('needle')
+        self.assertFalse(result['truncated'])
+        self.assertEqual(result['entries'][0]['matches'][0]['line'], 20_002)
+
     def test_nested_repetition(self):
         (self.folder/'long').write_text('a'*65000 + '!\n' + 'a'*100000 + '!\nAAA')
         start = time.monotonic()

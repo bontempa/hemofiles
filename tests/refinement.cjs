@@ -6,7 +6,7 @@ const { chromium } = require('playwright-core');
 
 const origin = 'http://127.0.0.1:32180';
 const assets = new Map([
-  ['/', 'web/index.html'], ['/app.js', 'web/app.js'], ['/style.css', 'web/style.css'],
+  ['/', 'web/index.html'], ['/favicon.svg', 'web/favicon.svg'], ['/app.js', 'web/app.js'], ['/style.css', 'web/style.css'],
   ['/client.js', 'web/client.js'], ['/client.wasm', 'web/client.wasm'],
   ...['ui.css', 'ui.js', 'search.css', 'search.js'].map(name => ['/hemocore/' + name, 'hemocore/' + name])
 ]);

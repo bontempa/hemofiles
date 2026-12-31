@@ -114,6 +114,32 @@ class Index(unittest.TestCase):
         self.assertEqual(rows, {'top': (7, True)})
         self.assertFalse(result['pending'])
 
+    def test_live_metadata_and_parent_access(self):
+        path = 'SSD-Storage/metadata'
+        root = self.root / path
+        inner = root / 'inner'
+        inner.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, root)
+        item = inner / 'item'
+        item.write_bytes(b'abc')
+        result, rows = self.listing(path)
+        self.assertEqual(rows, {'inner': (3, False)})
+        detail = json.loads(self.call('list', path=path+'/inner')[1])
+        entry, = detail['entries']
+        self.assertEqual(entry['size'], 3)
+        self.assertAlmostEqual(entry['modified'], item.stat().st_mtime, delta=2)
+        self.assertTrue(entry['writable'])
+        hit = self.entries(path, 'item')[path+'/inner/item']
+        self.assertAlmostEqual(hit['modified'], item.stat().st_mtime, delta=2)
+        self.assertTrue(hit['writable'])
+        if os.geteuid() != 0:
+            inner.chmod(0o555)
+            self.addCleanup(inner.chmod, 0o755)
+            self.assertFalse(self.entries(path, 'item')[path+'/inner/item']['writable'])
+            self.assertFalse(json.loads(self.call('list', path=path+'/inner')[1])['entries'][0]['writable'])
+            inner.chmod(0o755)
+            self.assertTrue(self.entries(path, 'item')[path+'/inner/item']['writable'])
+
     def test_listing_survives_steady_writes(self):
         path = 'SSD-Storage/active'
         root = self.root / path
